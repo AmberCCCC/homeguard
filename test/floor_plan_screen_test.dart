@@ -1,0 +1,173 @@
+// Widget test for the Floor Plan screen: loads a generated house with
+// hazards through fake Firebase services, then exercises selection, edit
+// mode and the 2D/3D switch at desktop and phone widths, failing on any
+// layout or hit-test exception.
+
+import 'dart:typed_data';
+
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:homeguard_ai/models/models.dart';
+import 'package:homeguard_ai/providers/app_state.dart';
+import 'package:homeguard_ai/screens/floorplan/floor_plan_screen.dart';
+import 'package:homeguard_ai/services/firestore_service.dart';
+import 'package:homeguard_ai/services/floor_plan_service.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _FakeUser implements User {
+  @override
+  String get uid => 'u1';
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
+}
+
+class _FakeAuth implements FirebaseAuth {
+  @override
+  User? get currentUser => _FakeUser();
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
+}
+
+class _FakeDb implements FirestoreService {
+  final List<Room> rooms;
+  final FloorPlan plan;
+  final List<Hazard> hazards;
+  final List<Inspection> inspections;
+  _FakeDb(this.rooms, this.plan, this.hazards, this.inspections);
+
+  @override
+  Future<HgUser?> loadUser(String userId) async => HgUser(
+      userId: 'u1', name: 'Test', email: 't@x.com', role: UserRole.homeowner, householdId: 'u1');
+  @override
+  Future<FamilyGroup?> loadFamilyGroupByOwner(String ownerId) async => null;
+  @override
+  Future<List<String>> loadJoinedHouseholdIds(String memberUserId) async => [];
+  @override
+  Future<List<FloorPlan>> loadFloorPlans(String householdId) async => [plan];
+  @override
+  Future<List<Room>> loadRooms(String householdId) async => rooms;
+  @override
+  Future<List<EscapePlan>> loadEscapePlans(String householdId) async => [];
+  @override
+  Future<List<Inspection>> loadInspections(String householdId) async => inspections;
+  @override
+  Future<List<Hazard>> loadHazards(String householdId) async => hazards;
+  @override
+  Future<List<SafetyScoreRecord>> loadSafetyScores(String householdId) async => [];
+  @override
+  Future<List<Appliance>> loadAppliances(String householdId) async => [];
+  @override
+  Future<List<Reminder>> loadReminders(String householdId) async => [];
+  @override
+  Future<List<HgAlert>> loadAlerts(String householdId) async => [];
+
+  // Every save/delete just succeeds.
+  @override
+  dynamic noSuchMethod(Invocation i) => Future<void>.value();
+}
+
+Future<AppState> _appState() async {
+  final layout = FloorPlanService.generateLayout(planId: 'p', householdId: 'u1', rooms: [
+    for (final t in ['Living Room', 'Kitchen', 'Bedroom', 'Bathroom'])
+      FloorPlanGeneratorInput(roomType: t, imageBytes: Uint8List(0)),
+  ]);
+  final plan = FloorPlan(planId: 'p', householdId: 'u1', doors: layout.doors);
+  final kitchen = layout.rooms.firstWhere((r) => r.roomType == 'Kitchen');
+  final hazards = [
+    Hazard(
+        hazardId: 'h1', inspectionId: 'i1', householdId: 'u1', roomId: kitchen.roomId,
+        type: 'LPG cylinder improperly stored next to a heat source',
+        severity: HazardSeverity.critical, description: 'Too close to the hob.',
+        recommendation: 'Store upright, away from heat.', anchor: 'stove'),
+    Hazard(
+        hazardId: 'h2', inspectionId: 'i1', householdId: 'u1', roomId: kitchen.roomId,
+        type: 'Overloaded electrical socket', severity: HazardSeverity.moderate,
+        description: 'Many plugs.', recommendation: 'Spread the load.', anchor: 'counter',
+        manuallyPlaced: true, relX: 0.3, relY: 0.3),
+  ];
+  final inspections = [
+    Inspection(
+        inspectionId: 'i1', householdId: 'u1', createdByUserId: 'u1',
+        roomLabel: 'Kitchen', roomId: kitchen.roomId, imageBase64: ''),
+  ];
+  final app = AppState(
+      auth: _FakeAuth(), firestoreService: _FakeDb(layout.rooms, plan, hazards, inspections));
+  await app.bootstrap();
+  return app;
+}
+
+Future<void> _pump(WidgetTester tester, AppState app, Size size) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(ChangeNotifierProvider.value(
+    value: app,
+    child: const MaterialApp(home: Scaffold(body: Padding(
+      padding: EdgeInsets.all(16),
+      child: FloorPlanScreen(),
+    ))),
+  ));
+  await tester.pumpAndSettle();
+}
+
+/// Taps the plan at a canvas point by mapping through the viewer.
+Future<void> _tapCanvas(WidgetTester tester, double x, double y) async {
+  final viewer = find.byType(InteractiveViewer);
+  await tester.ensureVisible(viewer);
+  await tester.pumpAndSettle();
+  final controller = tester.widget<InteractiveViewer>(viewer).transformationController!;
+  final m = controller.value;
+  final s = m.getMaxScaleOnAxis();
+  final t = m.getTranslation();
+  final origin = tester.getTopLeft(viewer);
+  await tester.tapAt(origin + Offset(t.x + x * s, t.y + y * s));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _tapText(WidgetTester tester, String text) async {
+  await tester.ensureVisible(find.text(text));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(text));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  for (final size in [const Size(1440, 1000), const Size(400, 860)]) {
+    testWidgets('floor plan screen works at ${size.width.toInt()} px wide', (tester) async {
+      final app = await tester.runAsync(_appState);
+      await _pump(tester, app!, size);
+      expect(find.text('AI Floor Plan & Escape Planner'), findsOneWidget);
+
+      final room = app.currentRooms.firstWhere((r) => r.roomType == 'Kitchen');
+      final hz = app.hazardPositionsForRoom(room);
+
+      // Select a room, a piece of furniture and both hazards, in view
+      // and in edit mode.
+      for (final edit in [false, true]) {
+        if (edit) {
+          await _tapText(tester, 'Edit floor plan layout');
+        }
+        await _tapCanvas(tester, room.x + 6, room.y + room.height - 6);
+        final f = room.furniture.first;
+        await _tapCanvas(tester, room.x + f.relX * room.width, room.y + f.relY * room.height);
+        for (final p in hz.values) {
+          await _tapCanvas(tester, room.x + p.x * room.width, room.y + p.y * room.height);
+          if (find.text('Close').evaluate().isNotEmpty) {
+            await _tapText(tester, 'Close');
+          }
+        }
+        if (edit) {
+          await _tapText(tester, 'Done editing layout');
+        }
+      }
+
+      await _tapText(tester, '3D');
+      await _tapText(tester, '2D Plan');
+      expect(tester.takeException(), isNull);
+    });
+  }
+}

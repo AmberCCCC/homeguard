@@ -1,0 +1,111 @@
+rules_version = '2';
+
+// Firestore security rules for HomeGuard AI, matching the Security NFR
+// in Section 3.4.2 ("account access requires a valid registered email
+// and password") and the Family Group sharing model in Section 1.3
+// (Scope) / Use Case 4.3.15: every account permanently owns its own
+// household (householdId == its own uid, set once at registration and
+// never changed again), and every document is scoped to one household.
+// Joining another account's Family Group doesn't replace your own
+// household -- it only grants your account VIEW access to that other
+// household too, recorded as a householdAccess doc, which is what lets
+// the app's household switcher (Dashboard) show it as an option.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // A household a user has been granted access to by joining its
+    // owner's Family Group, on top of their own (always == their uid).
+    // householdAccess doc IDs are "{householdId}_{memberUserId}", so
+    // this is a direct exists() lookup rather than a query -- rules
+    // can't run arbitrary where-queries as a security condition.
+    function hasHouseholdAccess(hid) {
+      return exists(/databases/$(database)/documents/householdAccess/$(hid + '_' + request.auth.uid));
+    }
+
+    function canViewHousehold(hid) {
+      return hid == request.auth.uid || hasHouseholdAccess(hid);
+    }
+
+    function ownerOfGroup(groupId) {
+      return get(/databases/$(database)/documents/familyGroups/$(groupId)).data.ownerId;
+    }
+
+    // -------------------- users --------------------
+    // Readable by any signed-in user (needed so a Homeowner can look a
+    // Family Member up by email when sending an invite, per Use Case
+    // 4.3.15). A profile can only ever be edited by its own owner --
+    // householdId is fixed to the owner's own uid for life, so (unlike
+    // the previous version of these rules) no other account ever needs
+    // to write it.
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == userId;
+      allow update: if signedIn() && request.auth.uid == userId;
+      allow delete: if false;
+    }
+
+    // -------------------- family group --------------------
+    match /familyGroups/{groupId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == request.resource.data.ownerId;
+      allow update, delete: if signedIn() && request.auth.uid == resource.data.ownerId;
+    }
+
+    match /familyGroupMembers/{memberId} {
+      allow read: if signedIn();
+      allow create: if signedIn() &&
+          request.auth.uid == ownerOfGroup(request.resource.data.groupId);
+      // The group owner manages membership; the invited user may also
+      // update the document once (setting their own userId) to accept.
+      allow update: if signedIn() && (
+        request.auth.uid == ownerOfGroup(resource.data.groupId) ||
+        request.auth.uid == request.resource.data.userId
+      );
+      allow delete: if signedIn() && request.auth.uid == ownerOfGroup(resource.data.groupId);
+    }
+
+    // A household's owner is the only one who may grant or revoke VIEW
+    // access to it (the doc ID's first half, before the "_"). The app
+    // never queries this collection directly -- loadJoinedHouseholdIds
+    // reads familyGroupMembers instead -- so no read rule is needed;
+    // hasHouseholdAccess() above reads it via exists(), which isn't
+    // subject to this collection's own read rule.
+    match /householdAccess/{accessId} {
+      allow read: if false;
+      allow write: if signedIn() && request.auth.uid == accessId.split('_')[0];
+    }
+
+    // -------------------- household-scoped collections --------------------
+    // FloorPlan, Room, EscapePlan, Inspection, Hazard, SafetyScore,
+    // Appliance, Reminder and Alert (Section 4.5, ERD) all carry a
+    // householdId field and share the same access rule: the household's
+    // own owner, plus anyone granted access via householdAccess, may
+    // read or write it. `collection` here is just the wildcard path
+    // segment captured by Firestore, checked against the list of
+    // household-scoped collection names below; for any other top-level
+    // collection (users, familyGroups, familyGroupMembers,
+    // householdAccess) this block simply denies and defers to their own
+    // dedicated match blocks above (Firestore grants access if ANY
+    // matching block allows the request, so this never narrows those
+    // collections' real rules).
+    function isHouseholdScopedCollection(collection) {
+      return collection in [
+        'floorPlans', 'rooms', 'escapePlans', 'inspections', 'hazards',
+        'safetyScores', 'appliances', 'reminders', 'alerts'
+      ];
+    }
+
+    match /{collection}/{docId} {
+      allow read, update, delete: if signedIn() &&
+          isHouseholdScopedCollection(collection) &&
+          canViewHousehold(resource.data.householdId);
+      allow create: if signedIn() &&
+          isHouseholdScopedCollection(collection) &&
+          canViewHousehold(request.resource.data.householdId);
+    }
+  }
+}
