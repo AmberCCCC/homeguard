@@ -1,0 +1,1563 @@
+// AI Floor Plan generator (Section 2.3 / Use Case 4.3.8).
+//
+// The report's flow is: the homeowner supplies photographs or a short
+// video per room, the AI Engine infers room boundaries, and the system
+// lays the identified rooms out as an editable 2D floor plan. For each
+// room photo the AI vision backend (AIVisionService.analyseRoomLayout)
+// estimates the room's floor size and detects the furniture in it with
+// its position on a top-down plan of that room; this service then packs
+// the rooms together so neighbouring rooms share walls (like a real
+// house), places each detected item to scale against the right wall,
+// seeds doors where they don't collide with furniture, and adds a front
+// door and windows on the outside walls.
+//
+// Everything lives in one canvas coordinate system (Room.x/y/width/
+// height, see the ERD, Section 4.5) at [kPxPerMeter] canvas units per
+// metre, which is what lets the 2D plan, the 3D view and the area labels
+// all agree. The result is still a fully editable FloorPlan: every room,
+// door, furniture item and hazard marker can be moved afterwards (Use
+// Case 4.3.9).
+
+import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:uuid/uuid.dart';
+
+import '../models/models.dart';
+import 'ai_vision_service.dart';
+import 'furniture_catalog.dart';
+
+/// Logical size of the floor-plan canvas (32 m x 22 m). Screens render
+/// this scaled to fit the available space.
+const double kCanvasWidth = 1600;
+const double kCanvasHeight = 1100;
+
+/// Canvas units per metre.
+const double kPxPerMeter = 50;
+
+/// Wall thicknesses in canvas units.
+const double kExteriorWallPx = 0.3 * kPxPerMeter;
+const double kInteriorWallPx = 0.12 * kPxPerMeter;
+
+/// Door leaf widths in canvas units.
+const double kInteriorDoorPx = 0.85 * kPxPerMeter;
+const double kExteriorDoorPx = 1.0 * kPxPerMeter;
+
+typedef PlanPoint = ({double x, double y});
+
+class FloorPlanGeneratorInput {
+  final String roomType;
+  final Uint8List imageBytes;
+
+  /// What the AI read from the photo (room size + detected furniture).
+  /// Null means "not analysed" and the room gets typical dimensions and
+  /// the standard furniture layout for its type.
+  final RoomLayoutResult? layout;
+
+  FloorPlanGeneratorInput({
+    required this.roomType,
+    required this.imageBytes,
+    this.layout,
+  });
+}
+
+/// One opening (door or window) cut into a [WallSegment], measured along
+/// the segment's axis in canvas units.
+class WallOpening {
+  final double start;
+  final double end;
+  final bool isDoor;
+  final bool exterior;
+  final String? doorId;
+
+  /// Unit vector (canvas axes) pointing into the room the door leaf
+  /// swings into.
+  final PlanPoint swing;
+
+  const WallOpening({
+    required this.start,
+    required this.end,
+    required this.isDoor,
+    this.exterior = false,
+    this.doorId,
+    this.swing = (x: 0, y: 0),
+  });
+}
+
+/// A straight piece of wall on the plan. [a]/[b] are the wall's centre
+/// line; [edge] is the coordinate of the room edge it belongs to (x for
+/// vertical walls, y for horizontal ones). Exterior walls sit entirely
+/// outside the room rectangle so they never cover furniture placed
+/// against them; interior walls are centred on the shared edge.
+class WallSegment {
+  final PlanPoint a;
+  final PlanPoint b;
+  final bool exterior;
+  final bool vertical;
+  final double thickness;
+  final double edge;
+  final String roomId;
+  final List<WallOpening> openings;
+
+  WallSegment({
+    required this.a,
+    required this.b,
+    required this.exterior,
+    required this.vertical,
+    required this.thickness,
+    required this.edge,
+    required this.roomId,
+    List<WallOpening>? openings,
+  }) : openings = openings ?? [];
+
+  double get from => vertical ? a.y : a.x;
+  double get to => vertical ? b.y : b.x;
+  double get length => to - from;
+}
+
+/// Escape-route geometry shared by the 2D and 3D views.
+class EscapeRouteGeometry {
+  final List<List<PlanPoint>> paths;
+  final PlanPoint? exitDoor;
+  final PlanPoint? outside;
+  const EscapeRouteGeometry(this.paths, this.exitDoor, this.outside);
+}
+
+class FloorPlanService {
+  static const _uuid = Uuid();
+
+  // ------------------------------------------------------------ layout
+  /// Room types the generator adds itself (not from photos).
+  static const kHallway = 'Hallway';
+  static const kStorage = 'Storage';
+
+  /// Realistic size range per room type, in metres: width along the row
+  /// of rooms, depth away from the hallway. AI size estimates and the
+  /// stretching needed to square the house off are both kept inside it,
+  /// so a bathroom can never become a 30 m² hall.
+  static const Map<String, ({double minW, double maxW, double minD, double maxD})> _limits = {
+    'Living Room': (minW: 3.6, maxW: 7.0, minD: 3.4, maxD: 5.5),
+    'Kitchen': (minW: 2.4, maxW: 4.8, minD: 2.4, maxD: 4.5),
+    'Bedroom': (minW: 2.8, maxW: 5.0, minD: 2.8, maxD: 4.5),
+    'Bathroom': (minW: 1.6, maxW: 2.8, minD: 1.8, maxD: 4.5),
+    'Other': (minW: 2.4, maxW: 5.0, minD: 2.4, maxD: 4.5),
+    kStorage: (minW: 1.0, maxW: 3.0, minD: 1.0, maxD: 4.5),
+  };
+
+  static ({double minW, double maxW, double minD, double maxD}) _limitsFor(String type) =>
+      _limits[type] ?? _limits['Other']!;
+
+  /// Which rooms grow (or shrink) first when a row has to fit the house
+  /// width: living rooms and bedrooms absorb it, wet rooms last.
+  static int _flexRank(String type) => switch (type) {
+        'Living Room' || 'Bedroom' || 'Other' => 0,
+        'Kitchen' => 1,
+        _ => 2,
+      };
+
+  static const double _hallDepthM = 1.2;
+
+  /// Lays the analysed rooms out as a home, zoned the way a typical
+  /// apartment is: bedrooms along the back with the bathroom beside them,
+  /// the living room directly below them -- the hub every room opens into,
+  /// with the front door -- and the kitchen to the right of the living
+  /// room. Homes with more than two bedrooms get a hallway instead, with
+  /// bedrooms and bathrooms on one side and living areas on the other.
+  /// Room sizes come from the AI's estimate for each photo, kept within
+  /// realistic limits for the room type; rooms widen within those limits
+  /// so the footprint is a clean rectangle, and any gap left over becomes
+  /// a storage cupboard. Each room is then furnished -- from what the AI
+  /// detected in its photo, or the standard layout for its type --
+  /// keeping every door's swing clear.
+  ///
+  /// Returns the input rooms first, in input order, followed by any
+  /// hallway or storage room it added.
+  static ({List<Room> rooms, List<Door> doors}) generateLayout({
+    required String planId,
+    required String householdId,
+    required List<FloorPlanGeneratorInput> rooms,
+  }) {
+    if (rooms.isEmpty) return (rooms: <Room>[], doors: <Door>[]);
+
+    // Preferred size of each room, within its type's limits.
+    final pref = [
+      for (final r in rooms)
+        () {
+          final typical = kTypicalRoomSizeM[r.roomType] ?? kTypicalRoomSizeM['Other']!;
+          final lim = _limitsFor(r.roomType);
+          return (
+            w: (r.layout?.widthM ?? typical.w).clamp(lim.minW, lim.maxW).toDouble(),
+            d: (r.layout?.depthM ?? typical.d).clamp(lim.minD, lim.maxD).toDouble(),
+          );
+        }(),
+    ];
+
+    Room make(String type, double x, double y, double w, double d, {Uint8List? photo}) => Room(
+          roomId: _uuid.v4(),
+          planId: planId,
+          householdId: householdId,
+          roomType: type,
+          x: x,
+          y: y,
+          width: w,
+          height: d,
+          photoBase64: photo == null ? null : base64Encode(photo),
+        );
+
+    // ---- one or two rooms: side by side, no hallway needed.
+    if (rooms.length <= 2) {
+      final depth = pref.map((p) => p.d).reduce(max);
+      final width = pref.fold<double>(0, (s, p) => s + p.w);
+      final s = _fitScale(width, depth);
+      final ox = (kCanvasWidth - width * kPxPerMeter * s) / 2;
+      final oy = (kCanvasHeight - depth * kPxPerMeter * s) / 2;
+      var x = 0.0;
+      final placed = <Room>[];
+      for (var i = 0; i < rooms.length; i++) {
+        placed.add(make(rooms[i].roomType, ox + x * kPxPerMeter * s, oy,
+            pref[i].w * kPxPerMeter * s, depth * kPxPerMeter * s,
+            photo: rooms[i].imageBytes));
+        x += pref[i].w;
+      }
+      final doors = computeDoors(placed);
+      final front = exteriorDoorFor(placed);
+      if (front != null) doors.add(front);
+      _furnishAll(placed, [for (final r in rooms) r.layout], doors);
+      return (rooms: placed, doors: doors);
+    }
+
+    // ---- the usual apartment: bedrooms with their bathroom beside them
+    // along the back, the living room directly below them as the hub
+    // every room opens into, and the kitchen to the right of the living
+    // room. Used whenever the living room can reach under every back
+    // room (up to two bedrooms); bigger homes get a hallway instead.
+    final hub = _hubLayout(rooms, pref, make);
+    if (hub != null) return hub;
+
+    // ---- otherwise: private rooms above a hallway, living areas below.
+    bool private(int i) => const {'Bedroom', 'Bathroom'}.contains(rooms[i].roomType);
+    var top = [for (var i = 0; i < rooms.length; i++) if (private(i)) i];
+    var bottom = [for (var i = 0; i < rooms.length; i++) if (!private(i)) i];
+    if (top.isEmpty || bottom.isEmpty) {
+      // Only one kind of room: split them over both sides.
+      final all = [...top, ...bottom];
+      top = all.sublist(0, all.length ~/ 2);
+      bottom = all.sublist(all.length ~/ 2);
+    }
+    double rowWidth(List<int> row) => row.fold<double>(0, (s, i) => s + pref[i].w);
+    // Keep the two sides roughly the same length.
+    while (rowWidth(top) - rowWidth(bottom) > 3.0 && top.length > 1) {
+      final move = top.lastWhere((i) => rooms[i].roomType == 'Bedroom', orElse: () => top.last);
+      top.remove(move);
+      bottom.add(move);
+    }
+    while (rowWidth(bottom) - rowWidth(top) > 3.0 && bottom.length > 1) {
+      final move = bottom.lastWhere((i) => rooms[i].roomType != 'Living Room',
+          orElse: () => bottom.last);
+      bottom.remove(move);
+      top.add(move);
+    }
+    // Bathrooms between bedrooms; living room first (by the front door),
+    // kitchen right next to it.
+    final beds = top.where((i) => rooms[i].roomType != 'Bathroom').toList();
+    final baths = top.where((i) => rooms[i].roomType == 'Bathroom').toList();
+    top = [
+      for (var k = 0; k < max(beds.length, baths.length); k++) ...[
+        if (k < beds.length) beds[k],
+        if (k < baths.length) baths[k],
+      ]
+    ];
+    int bottomRank(int i) => switch (rooms[i].roomType) {
+          'Living Room' => 0,
+          'Kitchen' => 1,
+          'Other' => 2,
+          _ => 3,
+        };
+    bottom.sort((a, b) => bottomRank(a).compareTo(bottomRank(b)));
+
+    // ---- widths: both sides span the same house width -- the longer
+    // side's natural length. The shorter side's rooms widen within their
+    // limits, and whatever is still left becomes a storage closet, rather
+    // than squeezing the longer side's rooms.
+    final houseW = max(rowWidth(top), rowWidth(bottom));
+
+    ({List<int> order, List<double> widths, double storage}) fit(List<int> row) {
+      final w = [for (final i in row) pref[i].w];
+      for (var pass = 0; pass < 30; pass++) {
+        final delta = houseW - w.fold<double>(0, (s, v) => s + v);
+        if (delta.abs() < 0.005) break;
+        var moved = false;
+        for (var rank = 0; rank <= 2 && !moved; rank++) {
+          final cand = [
+            for (var k = 0; k < row.length; k++)
+              if (_flexRank(rooms[row[k]].roomType) == rank &&
+                  (delta > 0
+                      ? w[k] < _limitsFor(rooms[row[k]].roomType).maxW - 1e-6
+                      : w[k] > _limitsFor(rooms[row[k]].roomType).minW + 1e-6))
+                k
+          ];
+          if (cand.isEmpty) continue;
+          for (final k in cand) {
+            final lim = _limitsFor(rooms[row[k]].roomType);
+            w[k] = (w[k] + delta / cand.length).clamp(lim.minW, lim.maxW).toDouble();
+          }
+          moved = true;
+        }
+        if (!moved) break;
+      }
+      final gap = houseW - w.fold<double>(0, (s, v) => s + v);
+      if (gap >= 0.9) return (order: row, widths: w, storage: gap);
+      // A sliver too small for a room: give it to the last room.
+      if (gap.abs() > 0.005) w[w.length - 1] += gap;
+      return (order: row, widths: w, storage: 0);
+    }
+
+    final topFit = fit(top);
+    final bottomFit = fit(bottom);
+    double rowDepth(List<int> row) {
+      final main = row.where((i) => rooms[i].roomType != 'Bathroom');
+      return (main.isEmpty ? row : main).map((i) => pref[i].d).reduce(max);
+    }
+
+    final topD = rowDepth(top);
+    final bottomD = rowDepth(bottom);
+    final houseD = topD + _hallDepthM + bottomD;
+    final s = _fitScale(houseW, houseD);
+    final ox = (kCanvasWidth - houseW * kPxPerMeter * s) / 2;
+    final oy = (kCanvasHeight - houseD * kPxPerMeter * s) / 2;
+    double px(double m) => m * kPxPerMeter * s;
+
+    final placed = List<Room?>.filled(rooms.length, null);
+    final extra = <Room>[];
+    void layRow(({List<int> order, List<double> widths, double storage}) f, double y, double d) {
+      var x = 0.0;
+      for (var k = 0; k < f.order.length; k++) {
+        final i = f.order[k];
+        placed[i] = make(rooms[i].roomType, ox + px(x), oy + px(y), px(f.widths[k]), px(d),
+            photo: rooms[i].imageBytes);
+        x += f.widths[k];
+      }
+      if (f.storage > 0) {
+        extra.add(make(kStorage, ox + px(x), oy + px(y), px(f.storage), px(d)));
+      }
+    }
+
+    layRow(topFit, 0, topD);
+    final hallway = make(kHallway, ox, oy + px(topD), px(houseW), px(_hallDepthM));
+    layRow(bottomFit, topD + _hallDepthM, bottomD);
+    final all = [...placed.cast<Room>(), hallway, ...extra];
+
+    // ---- doors: every room onto the hallway, kitchen <-> living room,
+    // and the front door at the hallway's end.
+    final doors = <Door>[];
+    for (final r in all) {
+      if (r == hallway) continue;
+      final d = _doorBetween(r, hallway);
+      if (d != null) doors.add(d);
+    }
+    final living = all.where((r) => r.roomType == 'Living Room');
+    final kitchens = all.where((r) => r.roomType == 'Kitchen');
+    for (final l in living) {
+      for (final k in kitchens) {
+        final d = _doorBetween(l, k);
+        if (d != null) doors.add(d);
+      }
+    }
+    doors.add(Door(doorId: _uuid.v4(), roomAId: hallway.roomId, side: 'left', t: 0.5));
+
+    _furnishAll(all, [for (final r in rooms) r.layout], doors);
+    return (rooms: all, doors: doors);
+  }
+
+  /// Widest the living room may get to reach under every back room.
+  static const double _maxHubWidthM = 8.0;
+
+  /// Door width plus clearance a back room needs over the living room to
+  /// have its door open into it.
+  static const double _hubDoorReachM = 1.1;
+
+  /// The hub layout described in [generateLayout], or null when it can't
+  /// work for these rooms (no bedroom/bathroom or no living area, more
+  /// than two bedrooms, or a living room that would have to be too wide).
+  static ({List<Room> rooms, List<Door> doors})? _hubLayout(
+    List<FloorPlanGeneratorInput> rooms,
+    List<({double w, double d})> pref,
+    Room Function(String type, double x, double y, double w, double d, {Uint8List? photo}) make,
+  ) {
+    String type(int i) => rooms[i].roomType;
+    final beds = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Bedroom') i];
+    final baths = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Bathroom') i];
+    final others = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Other') i];
+    final livings = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Living Room') i];
+    final kitchens = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Kitchen') i];
+    if (beds.length + baths.length == 0 || beds.length > 2) return null;
+
+    // The hub: the living room, or failing that a study/other room.
+    final hubPool = livings.isNotEmpty ? livings : others;
+    if (hubPool.isEmpty) return null;
+    final hub = hubPool.first;
+
+    // Back row: each bathroom to the right of a bedroom, then any other
+    // rooms (a study) -- all opening into the hub below.
+    final top = <int>[
+      for (var k = 0; k < max(beds.length, baths.length); k++) ...[
+        if (k < beds.length) beds[k],
+        if (k < baths.length) baths[k],
+      ],
+      ...others.where((i) => i != hub),
+      ...livings.where((i) => i != hub),
+    ];
+    // Front row: the hub, then the kitchen(s) to its right.
+    final bottomRest = kitchens;
+
+    double sum(Iterable<double> v) => v.fold<double>(0, (s, x) => s + x);
+
+    // Back row at a given house width: bedrooms widen first, then
+    // bathrooms, within their limits; any leftover is a storage cupboard.
+    ({List<double> w, double storage}) backRow(double houseW) {
+      final w = [for (final i in top) pref[i].w];
+      for (final wet in [false, true]) {
+        for (var pass = 0; pass < 6; pass++) {
+          final gap = houseW - sum(w);
+          if (gap <= 0.005) break;
+          final idx = [
+            for (var k = 0; k < top.length; k++)
+              if ((type(top[k]) == 'Bathroom') == wet &&
+                  w[k] < _limitsFor(type(top[k])).maxW - 1e-6)
+                k
+          ];
+          if (idx.isEmpty) break;
+          for (final k in idx) {
+            w[k] = (w[k] + gap / idx.length).clamp(0.0, _limitsFor(type(top[k])).maxW).toDouble();
+          }
+        }
+      }
+      final gap = houseW - sum(w);
+      if (gap >= 0.9) return (w: w, storage: gap);
+      if (gap > 0.005) w[w.length - 1] += gap;
+      return (w: w, storage: 0.0);
+    }
+
+    final restMin = sum(bottomRest.map((i) => _limitsFor(type(i)).minW));
+    var houseW = max(sum(top.map((i) => pref[i].w)),
+        pref[hub].w + sum(bottomRest.map((i) => pref[i].w)));
+    late ({List<double> w, double storage}) back;
+    late double hubW;
+    for (var iter = 0; iter < 6; iter++) {
+      back = backRow(houseW);
+      // The living room must reach under the last back room far enough
+      // for that room's door to open into it.
+      final lastStart = sum(back.w) - back.w.last;
+      hubW = top.length <= 1 ? pref[hub].w : max(pref[hub].w, lastStart + _hubDoorReachM);
+      if (hubW > _maxHubWidthM) return null;
+      if (bottomRest.isEmpty) {
+        houseW = max(houseW, hubW);
+        break;
+      }
+      // Leave the kitchen at least its minimum width.
+      if (houseW - hubW < restMin - 1e-6) {
+        houseW = hubW + restMin;
+        continue;
+      }
+      break;
+    }
+    final topW = back.w;
+    final topStorage = back.storage;
+
+    // Front row: the kitchen(s) take the rest of the width, within their
+    // limits; the living room takes any surplus, then a cupboard.
+    final restW = [for (final i in bottomRest) pref[i].w];
+    var gap = houseW - hubW - sum(restW);
+    if (gap < 0) {
+      // Narrow the kitchen(s) towards their minimum.
+      for (var k = 0; k < restW.length && gap < -0.005; k++) {
+        final give = min(-gap, restW[k] - _limitsFor(type(bottomRest[k])).minW);
+        restW[k] -= give;
+        gap += give;
+      }
+    }
+    for (var k = 0; k < restW.length && gap > 0.005; k++) {
+      final grow = min(gap, _limitsFor(type(bottomRest[k])).maxW - restW[k]);
+      if (grow > 0) {
+        restW[k] += grow;
+        gap -= grow;
+      }
+    }
+    if (gap > 0.005) {
+      final grow = min(gap, _maxHubWidthM - hubW);
+      hubW += grow;
+      gap -= grow;
+    }
+    final bottomStorage = gap >= 0.9 ? gap : 0.0;
+    if (gap > 0.005 && bottomStorage == 0) {
+      if (restW.isNotEmpty) {
+        restW[restW.length - 1] += gap;
+      } else {
+        hubW += gap;
+      }
+    }
+
+    double depth(Iterable<int> row) {
+      final main = row.where((i) => type(i) != 'Bathroom');
+      return (main.isEmpty ? row : main).map((i) => pref[i].d).reduce(max);
+    }
+
+    final topD = depth(top);
+    final bottomD = depth([hub, ...bottomRest]);
+    final houseD = topD + bottomD;
+    final s = _fitScale(houseW, houseD);
+    final ox = (kCanvasWidth - houseW * kPxPerMeter * s) / 2;
+    final oy = (kCanvasHeight - houseD * kPxPerMeter * s) / 2;
+    double px(double m) => m * kPxPerMeter * s;
+
+    final placed = List<Room?>.filled(rooms.length, null);
+    final extra = <Room>[];
+    var x = 0.0;
+    for (var k = 0; k < top.length; k++) {
+      final i = top[k];
+      placed[i] = make(type(i), ox + px(x), oy, px(topW[k]), px(topD), photo: rooms[i].imageBytes);
+      x += topW[k];
+    }
+    Room? topCupboard;
+    if (topStorage > 0) {
+      topCupboard = make(kStorage, ox + px(x), oy, px(topStorage), px(topD));
+      extra.add(topCupboard);
+    }
+    final hubRoom = make(type(hub), ox, oy + px(topD), px(hubW), px(bottomD),
+        photo: rooms[hub].imageBytes);
+    placed[hub] = hubRoom;
+    x = hubW;
+    for (var k = 0; k < bottomRest.length; k++) {
+      final i = bottomRest[k];
+      placed[i] = make(type(i), ox + px(x), oy + px(topD), px(restW[k]), px(bottomD),
+          photo: rooms[i].imageBytes);
+      x += restW[k];
+    }
+    Room? bottomCupboard;
+    if (bottomStorage > 0) {
+      bottomCupboard = make(kStorage, ox + px(x), oy + px(topD), px(bottomStorage), px(bottomD));
+      extra.add(bottomCupboard);
+    }
+    final all = [...placed.cast<Room>(), ...extra];
+
+    // Doors: every back room into the living room; the kitchen opens to
+    // the living room; a cupboard opens into whatever room it's next to.
+    final doors = <Door>[];
+    for (final i in top) {
+      final d = _doorBetween(placed[i]!, hubRoom);
+      if (d != null) doors.add(d);
+    }
+    final front = [hubRoom, for (final i in bottomRest) placed[i]!];
+    for (var k = 1; k < front.length; k++) {
+      final d = _doorBetween(front[k - 1], front[k]);
+      if (d != null) doors.add(d);
+    }
+    if (topCupboard != null) {
+      final below = all
+          .where((r) => r.y > topCupboard!.y + 1 && _sharedWall(topCupboard, r) != null)
+          .firstOrNull;
+      final d = below == null ? null : _doorBetween(topCupboard, below);
+      if (d != null) doors.add(d);
+    }
+    if (bottomCupboard != null) {
+      final d = _doorBetween(bottomCupboard, front.last);
+      if (d != null) doors.add(d);
+    }
+    final frontDoor = exteriorDoorFor([hubRoom]);
+    if (frontDoor != null) doors.add(frontDoor);
+
+    _furnishAll(all, [for (final r in rooms) r.layout], doors);
+    return (rooms: all, doors: doors);
+  }
+
+  /// Shrinks the layout to fit the canvas if it's very large.
+  static double _fitScale(double wM, double dM) {
+    const margin = 80.0;
+    return min(
+      1.0,
+      min((kCanvasWidth - 2 * margin) / (wM * kPxPerMeter),
+          (kCanvasHeight - 2 * margin) / (dM * kPxPerMeter)),
+    );
+  }
+
+  /// Furnishes [rooms] around their door swings; [layouts] holds the AI's
+  /// reading for the first rooms (the ones from photos).
+  static void _furnishAll(
+      List<Room> rooms, List<RoomLayoutResult?> layouts, List<Door> doors) {
+    for (var i = 0; i < rooms.length; i++) {
+      rooms[i].furniture = furnishRoom(rooms[i], i < layouts.length ? layouts[i] : null,
+          keepClear: _doorZones(rooms[i], rooms, doors));
+    }
+  }
+
+  /// [generateLayout]'s rooms only (doors can be re-derived with
+  /// [computeDoors] / [exteriorDoorFor], which find the same spots).
+  static List<Room> generateGridLayout({
+    required String planId,
+    required String householdId,
+    required List<FloorPlanGeneratorInput> rooms,
+  }) =>
+      generateLayout(planId: planId, householdId: householdId, rooms: rooms).rooms;
+
+  /// The floor area each door of [room] sweeps through, in metres
+  /// relative to the room's top-left corner.
+  static List<Rectangle<double>> _doorZones(
+      Room room, List<Room> rooms, List<Door> doors) {
+    final byId = {for (final r in rooms) r.roomId: r};
+    final zones = <Rectangle<double>>[];
+    for (final d in doors) {
+      if (d.roomAId != room.roomId && d.roomBId != room.roomId) continue;
+      final roomA = byId[d.roomAId];
+      if (roomA == null) continue;
+      final p = doorPosition(roomA, d);
+      final side = d.roomAId == room.roomId ? d.side : oppositeSide(d.side);
+      final width = (d.roomBId == null ? kExteriorDoorPx : kInteriorDoorPx) / kPxPerMeter;
+      final half = width / 2 + 0.1;
+      final depth = width + 0.15;
+      final ax = (p.x - room.x) / kPxPerMeter;
+      final ay = (p.y - room.y) / kPxPerMeter;
+      final w = room.width / kPxPerMeter;
+      final h = room.height / kPxPerMeter;
+      zones.add(switch (side) {
+        'left' => Rectangle(0, ay - half, depth, half * 2),
+        'right' => Rectangle(w - depth, ay - half, depth, half * 2),
+        'top' => Rectangle(ax - half, 0, half * 2, depth),
+        _ => Rectangle(ax - half, h - depth, half * 2, depth),
+      });
+    }
+    return zones;
+  }
+
+  /// Furniture for a freshly generated [room]: the items the AI detected
+  /// in its photo (snapped to walls and to scale), or the standard
+  /// layout for the room type if nothing was detected. Nothing is placed
+  /// inside [keepClear] (door swings, in room-local metres).
+  static List<FurniturePlacement> furnishRoom(Room room, RoomLayoutResult? layout,
+      {List<Rectangle<double>> keepClear = const []}) {
+    final placer =
+        _Placer(room.width / kPxPerMeter, room.height / kPxPerMeter, keepClear);
+    final detected = layout?.furniture ?? const <DetectedFurniture>[];
+    if (detected.isNotEmpty) {
+      for (final d in detected) {
+        placer.detected(d);
+      }
+      if (placer.items.isNotEmpty) return placer.build();
+    }
+    (_templates[room.roomType] ?? _furnishOther)(placer);
+    return placer.build();
+  }
+
+  static final Map<String, void Function(_Placer)> _templates = {
+    'Kitchen': _furnishKitchen,
+    'Bedroom': _furnishBedroom,
+    'Living Room': _furnishLiving,
+    'Bathroom': _furnishBathroom,
+    'Other': _furnishOther,
+    kHallway: (_) {},
+    kStorage: _furnishStorage,
+  };
+
+  static void _furnishStorage(_Placer p) {
+    p.wall('bookcase', 'top', p.w / 2, anyWall: true);
+  }
+
+  static void _furnishKitchen(_Placer p) {
+    // One run of units along the longest free wall: fridge at the end,
+    // then cabinets, hob, sink and dishwasher, stepping past doorways.
+    const run = [
+      'fridge', 'kitchen-base', 'stove', 'kitchen-base', 'kitchen-sink',
+      'dishwasher', 'kitchen-base', 'kitchen-base',
+    ];
+    final wall = p.freestWall(['top', 'bottom', 'left', 'right']);
+    final length = wall == 'top' || wall == 'bottom' ? p.w : p.h;
+    var along = 0.0;
+    for (final type in run) {
+      final w = furnitureDef(type).w;
+      while (along + w <= length - 0.1) {
+        if (p.wall(type, wall, along + w / 2, slide: false) != null) break;
+        along += 0.1;
+      }
+      if (along + w > length - 0.1) break;
+      along += w;
+    }
+    // Dining table in the open floor, at least 1 m from the worktop.
+    p.free('dining-4', p.w / 2, p.h / 2 + 0.4, p.h - 1.6 >= 1.7 ? 0 : 90, search: true);
+  }
+
+  static void _furnishBedroom(_Placer p) {
+    final isDouble = p.w >= 3.0 && p.h >= 3.0;
+    final bed = isDouble ? 'bed-1600' : 'bed-900';
+    final bedW = furnitureDef(bed).w;
+    final placed = p.wall(bed, 'top', isDouble ? p.w / 2 : bedW / 2 + 0.1, anyWall: true);
+    if (placed != null) {
+      // Nightstands either side of the bed head, on the same wall.
+      final along = placed.wall == 'top' || placed.wall == 'bottom' ? placed.cx : placed.cy;
+      for (final side in [-1, 1]) {
+        p.wall('nightstand', placed.wall, along + side * (bedW / 2 + 0.26), slide: false);
+      }
+    }
+    p.wall('wardrobe', 'bottom', p.w - 0.65, anyWall: true);
+    p.wall('desk', 'bottom', 0.7, anyWall: true);
+  }
+
+  static void _furnishLiving(_Placer p) {
+    final tv = p.wall('tv-stand', 'top', p.w / 2, anyWall: true);
+    final sofaWall = tv == null ? 'bottom' : oppositeSide(tv.wall);
+    final sofa = p.wall('sofa', sofaWall, sofaWall == 'top' || sofaWall == 'bottom' ? p.w / 2 : p.h / 2,
+        anyWall: true);
+    if (sofa != null) {
+      // Coffee table in front of the sofa.
+      final n = inwardNormal(sofa.wall);
+      final reach = 0.95 / 2 + 0.45 + 0.3;
+      p.free('coffee-table', sofa.cx + n.x * reach, sofa.cy + n.y * reach,
+          sofa.wall == 'left' || sofa.wall == 'right' ? 90 : 0,
+          search: true);
+    }
+    p.wall('armchair', 'right', p.h / 2, anyWall: true);
+    p.wall('bookcase', 'left', p.h / 2, anyWall: true);
+    p.free('plant', 0.35, 0.35, 0, search: true);
+  }
+
+  static void _furnishBathroom(_Placer p) {
+    if (p.w >= 1.85 || p.h >= 1.85) {
+      p.wall('bathtub', p.w >= p.h ? 'top' : 'left', 0.93, anyWall: true);
+    } else {
+      p.wall('shower', 'top', 0.53, anyWall: true);
+    }
+    p.wall('toilet', 'bottom', p.w - 0.35, anyWall: true);
+    p.wall('washbasin', 'bottom', p.w - 1.05, anyWall: true);
+    p.wall('washer', 'left', p.h - 0.4, anyWall: true);
+  }
+
+  static void _furnishOther(_Placer p) {
+    final desk = p.wall('desk', 'top', p.w / 2, anyWall: true);
+    if (desk != null) {
+      final n = inwardNormal(desk.wall);
+      p.free('office-chair', desk.cx + n.x * 0.62, desk.cy + n.y * 0.62,
+          switch (desk.wall) { 'right' => 270, 'bottom' => 0, 'left' => 90, _ => 180 },
+          search: true);
+    }
+    p.wall('bookcase', 'left', p.h / 2, anyWall: true);
+    p.free('plant', p.w - 0.35, p.h - 0.35, 0, search: true);
+  }
+
+  /// Keeps every room within canvas bounds after a drag/resize edit.
+  static Room clampToCanvas(Room r) {
+    r.width = r.width.clamp(80.0, kCanvasWidth);
+    r.height = r.height.clamp(80.0, kCanvasHeight);
+    r.x = r.x.clamp(0.0, kCanvasWidth - r.width);
+    r.y = r.y.clamp(0.0, kCanvasHeight - r.height);
+    return r;
+  }
+
+  // ------------------------------------------------------------ doors
+  // Thresholds a pair of rooms must meet to count as sharing a wall:
+  // overlapping along one axis (a real shared edge, not just a nearby
+  // corner) with a small gap along the other. Used only to seed a
+  // sensible starting set of doors -- once seeded, doors are freely
+  // editable and no longer recomputed.
+  static const double _gapTolerance = 40;
+  static const double _minOverlap = 26;
+
+  /// Which of room [a]'s four walls faces room [b], and how far along it
+  /// (0..1), or null if they don't share a wall. Door itself stores just
+  /// (roomAId, side, t), so re-deriving a door's canvas position from the
+  /// room's CURRENT rect (via [doorPosition]) always lands back on the
+  /// wall, even after the room has been dragged or resized.
+  static ({String side, double t})? facingSide(Room a, Room b) {
+    final s = _sharedWall(a, b);
+    if (s == null) return null;
+    final mid = (s.lo + s.hi) / 2;
+    return (side: s.side, t: _tFor(a, s.side, mid));
+  }
+
+  /// The wall [a] shares with [b]: which side of [a] it is and the
+  /// overlapping interval along that side, in canvas units.
+  static ({String side, double lo, double hi})? _sharedWall(Room a, Room b) {
+    final hGap = a.x < b.x ? b.x - (a.x + a.width) : a.x - (b.x + b.width);
+    if (hGap >= -4 && hGap <= _gapTolerance) {
+      final top = max(a.y, b.y);
+      final bottom = min(a.y + a.height, b.y + b.height);
+      if (bottom - top >= _minOverlap) {
+        return (side: a.x < b.x ? 'right' : 'left', lo: top, hi: bottom);
+      }
+    }
+    final vGap = a.y < b.y ? b.y - (a.y + a.height) : a.y - (b.y + b.height);
+    if (vGap >= -4 && vGap <= _gapTolerance) {
+      final left = max(a.x, b.x);
+      final right = min(a.x + a.width, b.x + b.width);
+      if (right - left >= _minOverlap) {
+        return (side: a.y < b.y ? 'bottom' : 'top', lo: left, hi: right);
+      }
+    }
+    return null;
+  }
+
+  static double _tFor(Room r, String side, double along) {
+    final vertical = side == 'left' || side == 'right';
+    return vertical
+        ? ((along - r.y) / r.height).clamp(0.0, 1.0)
+        : ((along - r.x) / r.width).clamp(0.0, 1.0);
+  }
+
+  /// A door's current canvas position, derived fresh from [roomA]'s
+  /// present rect -- never stale, since nothing about a door's position
+  /// is stored in absolute canvas coordinates.
+  static ({double x, double y}) doorPosition(Room roomA, Door door) {
+    switch (door.side) {
+      case 'right':
+        return (x: roomA.x + roomA.width, y: roomA.y + door.t * roomA.height);
+      case 'top':
+        return (x: roomA.x + door.t * roomA.width, y: roomA.y);
+      case 'bottom':
+        return (
+          x: roomA.x + door.t * roomA.width,
+          y: roomA.y + roomA.height
+        );
+      case 'left':
+      default:
+        return (x: roomA.x, y: roomA.y + door.t * roomA.height);
+    }
+  }
+
+  /// Unit vector pointing from [side] of a room into that room.
+  static PlanPoint inwardNormal(String side) => switch (side) {
+        'left' => (x: 1.0, y: 0.0),
+        'right' => (x: -1.0, y: 0.0),
+        'top' => (x: 0.0, y: 1.0),
+        _ => (x: 0.0, y: -1.0),
+      };
+
+  static String oppositeSide(String side) => switch (side) {
+        'left' => 'right',
+        'right' => 'left',
+        'top' => 'bottom',
+        _ => 'top',
+      };
+
+  /// A door's position and orientation for the facing edge between [a]
+  /// and [b], or null if they don't share a wall. Used as a fallback by
+  /// the escape route when no door has actually been placed for a given
+  /// hop yet.
+  static ({double x, double y, bool vertical})? facingDoorFor(Room a, Room b) {
+    final fs = facingSide(a, b);
+    if (fs == null) return null;
+    final temp = Door(doorId: '', roomAId: a.roomId, side: fs.side, t: fs.t);
+    final p = doorPosition(a, temp);
+    return (x: p.x, y: p.y, vertical: temp.vertical);
+  }
+
+  /// Footprint of a placed furniture item in canvas units.
+  static Rectangle<double> furnitureRect(Room room, FurniturePlacement f) {
+    final fp = furnitureFootprintM(f);
+    final w = fp.w * kPxPerMeter;
+    final d = fp.d * kPxPerMeter;
+    final cx = room.x + f.relX * room.width;
+    final cy = room.y + f.relY * room.height;
+    return Rectangle(cx - w / 2, cy - d / 2, w, d);
+  }
+
+  /// Whether a door of [width] centred at [along] on [side] of [room] has
+  /// room to open -- no furniture in the square its leaf sweeps through.
+  static bool _doorIsClear(Room room, String side, double along, double width) {
+    final depth = width + 0.1 * kPxPerMeter;
+    final half = width / 2 + 4;
+    final Rectangle<double> zone = switch (side) {
+      'left' => Rectangle(room.x, along - half, depth, half * 2),
+      'right' => Rectangle(room.x + room.width - depth, along - half, depth, half * 2),
+      'top' => Rectangle(along - half, room.y, half * 2, depth),
+      _ => Rectangle(along - half, room.y + room.height - depth, half * 2, depth),
+    };
+    return !room.furniture.any((f) => furnitureRect(room, f).intersects(zone));
+  }
+
+  /// Candidate door centres along [lo]..[hi], nearest [preferred] first.
+  static Iterable<double> _candidates(
+      double lo, double hi, double width, double preferred) sync* {
+    final a = lo + width / 2 + 6;
+    final b = hi - width / 2 - 6;
+    if (a > b) {
+      yield (lo + hi) / 2;
+      return;
+    }
+    final start = preferred.clamp(a, b);
+    yield start;
+    for (var step = 5.0; start - step >= a || start + step <= b; step += 5) {
+      if (start - step >= a) yield start - step;
+      if (start + step <= b) yield start + step;
+    }
+  }
+
+  /// Seeds an initial set of doors for a freshly generated layout, one
+  /// per pair of rooms that share a wall, slid along that wall to the
+  /// spot closest to its middle where the door can open without hitting
+  /// furniture on either side. The homeowner can then add, move or
+  /// delete doors freely on the Floor Plan Editor.
+  static List<Door> computeDoors(List<Room> rooms) {
+    final doors = <Door>[];
+    for (var i = 0; i < rooms.length; i++) {
+      for (var j = i + 1; j < rooms.length; j++) {
+        final d = _doorBetween(rooms[i], rooms[j]);
+        if (d != null) doors.add(d);
+      }
+    }
+    return doors;
+  }
+
+  /// A door in the wall [a] shares with [b] (null if they don't share
+  /// one), near a corner as in most homes -- which leaves the middle of
+  /// the wall free for a bed head, sofa or worktop -- and where it can
+  /// open without hitting furniture on either side.
+  static Door? _doorBetween(Room a, Room b) {
+    final s = _sharedWall(a, b);
+    if (s == null) return null;
+    var along = (s.lo + s.hi) / 2;
+    final nearCorner = s.lo + kInteriorDoorPx / 2 + 0.15 * kPxPerMeter;
+    for (final c in _candidates(s.lo, s.hi, kInteriorDoorPx, nearCorner)) {
+      if (_doorIsClear(a, s.side, c, kInteriorDoorPx) &&
+          _doorIsClear(b, oppositeSide(s.side), c, kInteriorDoorPx)) {
+        along = c;
+        break;
+      }
+    }
+    return Door(
+      doorId: _uuid.v4(),
+      roomAId: a.roomId,
+      roomBId: b.roomId,
+      side: s.side,
+      t: _tFor(a, s.side, along),
+    );
+  }
+
+  /// A front door on an outside wall -- preferably the living room's,
+  /// on the bottom wall, wherever it can open freely.
+  static Door? exteriorDoorFor(List<Room> rooms) {
+    if (rooms.isEmpty) return null;
+    const preference = ['Living Room', 'Other', 'Kitchen', 'Bedroom', 'Bathroom'];
+    final ordered = [...rooms]..sort((a, b) {
+        int rank(Room r) {
+          final i = preference.indexOf(r.roomType);
+          return i == -1 ? preference.length : i;
+        }
+
+        return rank(a).compareTo(rank(b));
+      });
+    final walls = buildWalls(rooms, const []);
+    for (final room in ordered) {
+      for (final side in ['bottom', 'left', 'right', 'top']) {
+        final vertical = side == 'left' || side == 'right';
+        final edge = switch (side) {
+          'left' => room.x,
+          'right' => room.x + room.width,
+          'top' => room.y,
+          _ => room.y + room.height,
+        };
+        final segs = walls.where((w) =>
+            w.exterior &&
+            w.roomId == room.roomId &&
+            w.vertical == vertical &&
+            (w.edge - edge).abs() < 1);
+        for (final seg in segs) {
+          final lo = max(seg.from, vertical ? room.y : room.x);
+          final hi = min(seg.to, vertical ? room.y + room.height : room.x + room.width);
+          if (hi - lo < kExteriorDoorPx + 20) continue;
+          for (final c in _candidates(lo, hi, kExteriorDoorPx, (lo + hi) / 2)) {
+            if (_doorIsClear(room, side, c, kExteriorDoorPx)) {
+              return Door(
+                doorId: _uuid.v4(),
+                roomAId: room.roomId,
+                side: side,
+                t: _tFor(room, side, c),
+              );
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------ walls
+  /// Every wall of the plan, split into exterior pieces (not shared with
+  /// another room) and interior pieces (emitted once per shared edge),
+  /// with door and window openings cut into them.
+  static List<WallSegment> buildWalls(List<Room> rooms, List<Door> doors) {
+    final out = <WallSegment>[];
+    const tol = 3.0;
+
+    bool insideAnyRoom(double x, double y) => rooms.any((r) =>
+        x > r.x + 0.5 &&
+        x < r.x + r.width - 0.5 &&
+        y > r.y + 0.5 &&
+        y < r.y + r.height - 0.5);
+
+    for (var i = 0; i < rooms.length; i++) {
+      final r = rooms[i];
+      for (final side in ['top', 'bottom', 'left', 'right']) {
+        final vertical = side == 'left' || side == 'right';
+        final edge = switch (side) {
+          'left' => r.x,
+          'right' => r.x + r.width,
+          'top' => r.y,
+          _ => r.y + r.height,
+        };
+        final s0 = vertical ? r.y : r.x;
+        final s1 = vertical ? r.y + r.height : r.x + r.width;
+
+        // Pieces of this edge covered by a neighbour's opposite edge.
+        final covers = <({double lo, double hi, int j})>[];
+        for (var j = 0; j < rooms.length; j++) {
+          if (j == i) continue;
+          final o = rooms[j];
+          final oEdge = switch (oppositeSide(side)) {
+            'left' => o.x,
+            'right' => o.x + o.width,
+            'top' => o.y,
+            _ => o.y + o.height,
+          };
+          if ((oEdge - edge).abs() > tol) continue;
+          final lo = max(s0, vertical ? o.y : o.x);
+          final hi = min(s1, vertical ? o.y + o.height : o.x + o.width);
+          if (hi - lo > 1) covers.add((lo: lo, hi: hi, j: j));
+        }
+        final cuts = <double>{s0, s1};
+        for (final c in covers) {
+          cuts..add(c.lo)..add(c.hi);
+        }
+        final sorted = cuts.toList()..sort();
+        for (var k = 0; k < sorted.length - 1; k++) {
+          final lo = sorted[k];
+          final hi = sorted[k + 1];
+          if (hi - lo < 1) continue;
+          final midS = (lo + hi) / 2;
+          final cover = covers.where((c) => c.lo <= midS && c.hi >= midS);
+          if (cover.isNotEmpty) {
+            if (cover.first.j < i) continue; // emitted by the other room
+            out.add(_segment(r.roomId, vertical, edge, edge, lo, hi,
+                kInteriorWallPx, false, kInteriorWallPx / 2, kInteriorWallPx / 2));
+          } else {
+            // Exterior: sits fully outside the room; extend the ends at
+            // convex corners so neighbouring outside walls meet cleanly.
+            final n = inwardNormal(side);
+            const t = kExteriorWallPx;
+            final centre = edge - (vertical ? n.x : n.y) * t / 2;
+            double extend(double at, double dir) {
+              final probeS = at + dir * t / 2;
+              final probeN = edge - (vertical ? n.x : n.y) * t / 2;
+              final inside = vertical
+                  ? insideAnyRoom(probeN, probeS)
+                  : insideAnyRoom(probeS, probeN);
+              return inside ? 0 : t;
+            }
+
+            out.add(_segment(r.roomId, vertical, edge, centre, lo, hi, t, true,
+                extend(lo, -1), extend(hi, 1)));
+          }
+        }
+      }
+    }
+
+    _cutDoors(out, rooms, doors);
+    _cutWindows(out, rooms);
+    return out;
+  }
+
+  static WallSegment _segment(String roomId, bool vertical, double edge,
+      double centre, double lo, double hi, double thickness, bool exterior,
+      double extLo, double extHi) {
+    final a = vertical ? (x: centre, y: lo - extLo) : (x: lo - extLo, y: centre);
+    final b = vertical ? (x: centre, y: hi + extHi) : (x: hi + extHi, y: centre);
+    return WallSegment(
+      a: a,
+      b: b,
+      exterior: exterior,
+      vertical: vertical,
+      thickness: thickness,
+      edge: edge,
+      roomId: roomId,
+    );
+  }
+
+  static void _cutDoors(
+      List<WallSegment> walls, List<Room> rooms, List<Door> doors) {
+    final byId = {for (final r in rooms) r.roomId: r};
+    for (final d in doors) {
+      final roomA = byId[d.roomAId];
+      if (roomA == null) continue;
+      final p = doorPosition(roomA, d);
+      final exterior = d.roomBId == null;
+      final width = exterior ? kExteriorDoorPx : kInteriorDoorPx;
+      final along = d.vertical ? p.y : p.x;
+      final edge = d.vertical ? p.x : p.y;
+      final seg = walls.where((w) =>
+          w.vertical == d.vertical &&
+          (w.edge - edge).abs() < 3 &&
+          along >= w.from - 1 &&
+          along <= w.to + 1);
+      if (seg.isEmpty) continue;
+      final s = seg.first;
+      final lo = max(s.from, along - width / 2);
+      final hi = min(s.to, along + width / 2);
+      s.openings.add(WallOpening(
+        start: lo,
+        end: hi,
+        isDoor: true,
+        exterior: exterior,
+        doorId: d.doorId,
+        swing: inwardNormal(d.side),
+      ));
+    }
+  }
+
+  static void _cutWindows(List<WallSegment> walls, List<Room> rooms) {
+    final byId = {for (final r in rooms) r.roomId: r};
+    for (final w in walls.where((w) => w.exterior)) {
+      final room = byId[w.roomId];
+      if (room == null) continue;
+      // Only the part of the wall along the room itself, not the corner
+      // extensions.
+      final lo = max(w.from, w.vertical ? room.y : room.x) + 0.35 * kPxPerMeter;
+      final hi = min(w.to, w.vertical ? room.y + room.height : room.x + room.width) -
+          0.35 * kPxPerMeter;
+      final len = hi - lo;
+      final width = (room.roomType == 'Bathroom' ? 0.6 : 1.2) * kPxPerMeter;
+      if (len < width + 10) continue;
+      final count = len >= 5.0 * kPxPerMeter ? 2 : 1;
+      for (var k = 0; k < count; k++) {
+        final centre = lo + len * (k + 0.5) / count;
+        final options = [centre, centre - width, centre + width];
+        for (final c in options) {
+          final s = c - width / 2;
+          final e = c + width / 2;
+          if (s < lo || e > hi) continue;
+          final clash = w.openings.any((o) =>
+              s < o.end + 0.3 * kPxPerMeter && e > o.start - 0.3 * kPxPerMeter);
+          if (clash) continue;
+          w.openings.add(WallOpening(start: s, end: e, isDoor: false));
+          break;
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ hazards
+  /// Where each of [hazards] (all in [room]) should be drawn, as 0..1
+  /// fractions of the room. A hazard the homeowner dragged stays where
+  /// they put it; otherwise it's pinned onto the object the AI said it's
+  /// next to -- the stove for unattended cooking, the basin for exposed
+  /// wiring near water, the doorway for a blocked exit -- so it follows
+  /// that furniture if it's moved. Several hazards on the same object
+  /// are spread out side by side instead of stacking.
+  ///
+  /// Pass [allRooms] (the whole plan) so a hazard anchored to a window can
+  /// be pinned on one of the room's actual windows.
+  static Map<String, PlanPoint> resolveHazardPositions(
+      Room room, List<Door> doors, List<Hazard> hazards,
+      {List<Room>? allRooms}) {
+    final out = <String, PlanPoint>{};
+    final groups = <String, List<Hazard>>{};
+    for (final h in hazards) {
+      if (h.manuallyPlaced || h.anchor == null) {
+        out[h.hazardId] = (x: h.relX, y: h.relY);
+      } else {
+        groups.putIfAbsent(h.anchor!, () => []).add(h);
+      }
+    }
+    final w = room.width / kPxPerMeter;
+    final hM = room.height / kPxPerMeter;
+    PlanPoint rel(double xM, double yM) => (
+          x: (xM / w).clamp(0.04, 0.96),
+          y: (yM / hM).clamp(0.04, 0.96),
+        );
+
+    for (final entry in groups.entries) {
+      final list = entry.value;
+      const spread = 0.5;
+      double offset(int k) => (k - (list.length - 1) / 2) * spread;
+      final anchor = _anchorPoint(room, doors, entry.key, allRooms);
+      for (var k = 0; k < list.length; k++) {
+        final h = list[k];
+        if (anchor == null) {
+          out[h.hazardId] = (x: h.relX, y: h.relY);
+          continue;
+        }
+        final o = offset(k);
+        out[h.hazardId] =
+            rel(anchor.x + anchor.lateral.x * o, anchor.y + anchor.lateral.y * o);
+      }
+    }
+    _separate(out, hazards.where((h) => !h.manuallyPlaced).map((h) => h.hazardId).toSet(), w, hM);
+    return out;
+  }
+
+  /// Nudges auto-placed markers ([movable]) apart so no two are closer
+  /// than half a metre and they never hide each other.
+  static void _separate(Map<String, PlanPoint> rel, Set<String> movable, double w, double h) {
+    const minDist = 0.5;
+    final ids = rel.keys.toList();
+    for (var iter = 0; iter < 12; iter++) {
+      var moved = false;
+      for (var i = 0; i < ids.length; i++) {
+        for (var j = i + 1; j < ids.length; j++) {
+          final a = rel[ids[i]]!, b = rel[ids[j]]!;
+          var dx = (b.x - a.x) * w, dy = (b.y - a.y) * h;
+          var d = sqrt(dx * dx + dy * dy);
+          if (d >= minDist) continue;
+          if (d < 1e-6) {
+            dx = 1;
+            dy = 0;
+            d = 1;
+          }
+          final push = (minDist - d) / 2 + 0.01;
+          final mi = movable.contains(ids[i]), mj = movable.contains(ids[j]);
+          if (!mi && !mj) continue;
+          final share = mi && mj ? 1.0 : 2.0;
+          PlanPoint shift(PlanPoint p, double sign) => (
+                x: (p.x + sign * dx / d * push * share / w).clamp(0.04, 0.96),
+                y: (p.y + sign * dy / d * push * share / h).clamp(0.04, 0.96),
+              );
+          if (mi) rel[ids[i]] = shift(a, -1);
+          if (mj) rel[ids[j]] = shift(b, 1);
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+  }
+
+  /// A point (metres, room-local) for [anchor], plus the direction to
+  /// spread several markers along.
+  static ({double x, double y, PlanPoint lateral})? _anchorPoint(
+      Room room, List<Door> doors, String anchor, List<Room>? allRooms) {
+    final w = room.width / kPxPerMeter;
+    final h = room.height / kPxPerMeter;
+    final types = kHazardAnchorTypes[anchor];
+    if (types != null) {
+      for (final type in types) {
+        final f = room.furniture
+            .where((f) => canonicalFurnitureType(f.icon) == type)
+            .firstOrNull;
+        if (f == null) continue;
+        final fp = furnitureFootprintM(f);
+        final cx = f.relX * w;
+        final cy = f.relY * h;
+        // On the item, towards its front edge (the side facing the room).
+        final front = switch (f.rotation % 360) {
+          90 => (x: -1.0, y: 0.0),
+          180 => (x: 0.0, y: -1.0),
+          270 => (x: 1.0, y: 0.0),
+          _ => (x: 0.0, y: 1.0),
+        };
+        final reach = (front.x != 0 ? fp.w : fp.d) / 2 * 0.55;
+        return (
+          x: cx + front.x * reach,
+          y: cy + front.y * reach,
+          lateral: (x: front.y.abs(), y: front.x.abs()),
+        );
+      }
+      return null;
+    }
+    switch (anchor) {
+      case 'door':
+        // Prefer the way out of the house, then any door on this room.
+        final own = doors.where((d) => d.roomAId == room.roomId).toList()
+          ..sort((a, b) =>
+              (a.roomBId == null ? 0 : 1).compareTo(b.roomBId == null ? 0 : 1));
+        if (own.isEmpty) return null;
+        final d = own.first;
+        final p = doorPosition(room, d);
+        final n = inwardNormal(d.side);
+        return (
+          x: (p.x - room.x) / kPxPerMeter + n.x * 0.6,
+          y: (p.y - room.y) / kPxPerMeter + n.y * 0.6,
+          lateral: (x: n.y.abs(), y: n.x.abs()),
+        );
+      case 'ceiling':
+        return (x: w / 2, y: h / 2, lateral: (x: 1.0, y: 0.0));
+      case 'window':
+        // Just inside the middle of one of this room's windows.
+        if (allRooms != null) {
+          for (final wall in buildWalls(allRooms, doors)) {
+            if (wall.roomId != room.roomId) continue;
+            for (final o in wall.openings.where((o) => !o.isDoor)) {
+              final along = (o.start + o.end) / 2;
+              final side = wall.vertical
+                  ? (wall.edge <= room.x + 1 ? 'left' : 'right')
+                  : (wall.edge <= room.y + 1 ? 'top' : 'bottom');
+              final n = inwardNormal(side);
+              final px = wall.vertical ? wall.edge : along;
+              final py = wall.vertical ? along : wall.edge;
+              return (
+                x: (px - room.x) / kPxPerMeter + n.x * 0.4,
+                y: (py - room.y) / kPxPerMeter + n.y * 0.4,
+                lateral: (x: n.y.abs(), y: n.x.abs()),
+              );
+            }
+          }
+        }
+        // No window on the plan: fall back to a wall without a door.
+        continue wall;
+      wall:
+      case 'wall':
+        // Middle of a wall with no doorway on it, just inside the room.
+        final sidesWithDoor = doors
+            .where((d) => d.roomAId == room.roomId)
+            .map((d) => d.side)
+            .toSet();
+        for (final side in ['left', 'right', 'top', 'bottom']) {
+          if (sidesWithDoor.contains(side)) continue;
+          return switch (side) {
+            'left' => (x: 0.25, y: h / 2, lateral: (x: 0.0, y: 1.0)),
+            'right' => (x: w - 0.25, y: h / 2, lateral: (x: 0.0, y: 1.0)),
+            'top' => (x: w / 2, y: 0.25, lateral: (x: 1.0, y: 0.0)),
+            _ => (x: w / 2, y: h - 0.25, lateral: (x: 1.0, y: 0.0)),
+          };
+        }
+        return (x: 0.25, y: h / 2, lateral: (x: 0.0, y: 1.0));
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------- escape route
+  /// The escape route as drawable polylines: each room's path to the
+  /// exit room bends through the doorway between consecutive rooms, then
+  /// leaves the exit room through its outside door to a point beyond the
+  /// wall.
+  static EscapeRouteGeometry routeGeometry(
+      List<Room> rooms, List<Door> doors, Map<String, List<String>> routes) {
+    final byId = {for (final r in rooms) r.roomId: r};
+
+    // Where the route leaves the house: the exit room's outside door (or
+    // its wall nearest the edge of the plot if it has none yet).
+    PlanPoint? exitDoor;
+    PlanPoint? outside;
+    final exitRoom = routes.isEmpty ? null : byId[routes.values.first.last];
+    if (exitRoom != null) {
+      final exterior =
+          doors.where((d) => d.roomAId == exitRoom.roomId && d.roomBId == null);
+      String side;
+      double t;
+      if (exterior.isNotEmpty) {
+        side = exterior.first.side;
+        t = exterior.first.t;
+      } else {
+        final distances = {
+          'left': exitRoom.x,
+          'top': exitRoom.y,
+          'right': kCanvasWidth - (exitRoom.x + exitRoom.width),
+          'bottom': kCanvasHeight - (exitRoom.y + exitRoom.height),
+        };
+        side = distances.entries.reduce((a, b) => a.value <= b.value ? a : b).key;
+        t = 0.5;
+      }
+      final p = doorPosition(
+          exitRoom, Door(doorId: '', roomAId: exitRoom.roomId, side: side, t: t));
+      final n = inwardNormal(side);
+      exitDoor = (x: p.x, y: p.y);
+      outside = (x: p.x - n.x * 1.2 * kPxPerMeter, y: p.y - n.y * 1.2 * kPxPerMeter);
+    }
+
+    // Each room's route: from its centre through each doorway, and on
+    // entering the exit room straight to its outside door -- not via the
+    // middle of that room (for a hallway that would double back).
+    final paths = <List<PlanPoint>>[];
+    for (final route in routes.values) {
+      if (route.length < 2) continue;
+      final pts = <PlanPoint>[];
+      for (var i = 0; i < route.length - 1; i++) {
+        final a = byId[route[i]];
+        final b = byId[route[i + 1]];
+        if (a == null || b == null) continue;
+        if (pts.isEmpty) pts.add((x: a.centerX, y: a.centerY));
+        final placed = doors.where((d) =>
+            (d.roomAId == a.roomId && d.roomBId == b.roomId) ||
+            (d.roomAId == b.roomId && d.roomBId == a.roomId));
+        PlanPoint? bend;
+        if (placed.isNotEmpty) {
+          final d = placed.first;
+          final p = doorPosition(d.roomAId == a.roomId ? a : b, d);
+          bend = (x: p.x, y: p.y);
+        } else {
+          final g = facingDoorFor(a, b);
+          if (g != null) bend = (x: g.x, y: g.y);
+        }
+        if (bend != null) pts.add(bend);
+        final last = i == route.length - 2;
+        pts.add(last && exitDoor != null ? exitDoor : (x: b.centerX, y: b.centerY));
+      }
+      if (pts.length >= 2) paths.add(pts);
+    }
+    if (exitRoom != null && exitDoor != null && outside != null) {
+      // From the exit room itself (unless it's just a hallway), then out.
+      paths.add([
+        if (exitRoom.roomType != kHallway) (x: exitRoom.centerX, y: exitRoom.centerY),
+        exitDoor,
+        outside,
+      ]);
+    }
+    return EscapeRouteGeometry(paths, exitDoor, outside);
+  }
+}
+
+/// Places furniture inside a room measured in metres -- against walls,
+/// without overlaps and outside door swings -- then converts the result
+/// into FurniturePlacements.
+class _Placer {
+  final double w;
+  final double h;
+  final List<Rectangle<double>> keepClear;
+  final items = <({String type, double cx, double cy, int rot})>[];
+  static const _uuid = Uuid();
+
+  /// Clearance between an item and the wall line (half an interior wall
+  /// plus a hair), so items sit visibly against the wall.
+  static const gap = 0.08;
+
+  _Placer(this.w, this.h, [this.keepClear = const []]);
+
+  static int _rotFor(String wall) =>
+      switch (wall) { 'right' => 90, 'bottom' => 180, 'left' => 270, _ => 0 };
+
+  ({double w, double d}) _foot(String type, int rot) {
+    final def = furnitureDef(type);
+    return rot % 180 == 0 ? (w: def.w, d: def.d) : (w: def.d, d: def.w);
+  }
+
+  bool _fits(String type, double cx, double cy, int rot) {
+    final f = _foot(type, rot);
+    if (cx - f.w / 2 < gap - 0.001 ||
+        cx + f.w / 2 > w - gap + 0.001 ||
+        cy - f.d / 2 < gap - 0.001 ||
+        cy + f.d / 2 > h - gap + 0.001) {
+      return false;
+    }
+    final me = Rectangle(cx - f.w / 2, cy - f.d / 2, f.w, f.d);
+    bool hits(Rectangle<double> o) {
+      final x = me.intersection(o);
+      return x != null && x.width > 0.01 && x.height > 0.01;
+    }
+
+    if (keepClear.any(hits)) return false;
+    for (final o in items) {
+      final of = _foot(o.type, o.rot);
+      if (hits(Rectangle(o.cx - of.w / 2, o.cy - of.d / 2, of.w, of.d))) return false;
+    }
+    return true;
+  }
+
+  /// Centre of [type] with its back against [wall], [along] metres from
+  /// that wall's start (left end for top/bottom, top end for left/right).
+  (double, double) _onWall(String type, String wall, double along) {
+    final f = _foot(type, _rotFor(wall));
+    return switch (wall) {
+      'top' => (along, gap + f.d / 2),
+      'bottom' => (along, h - gap - f.d / 2),
+      'left' => (gap + f.w / 2, along),
+      _ => (w - gap - f.w / 2, along),
+    };
+  }
+
+  /// Puts [type] with its back against [wall] at [along]. If that spot is
+  /// taken and [slide] is set, the nearest free spot along the same wall
+  /// is used; with [anyWall], the other walls are tried after that.
+  ({double cx, double cy, int rot, String wall})? wall(String type, String wall, double along,
+      {bool slide = true, bool anyWall = false}) {
+    final walls = [wall, if (anyWall) ...['top', 'bottom', 'left', 'right'].where((x) => x != wall)];
+    for (final wl in walls) {
+      final rot = _rotFor(wl);
+      final length = wl == 'top' || wl == 'bottom' ? w : h;
+      final start = wl == wall ? along : length / 2;
+      final tries = [start];
+      if (slide) {
+        for (var d = 0.1; d < length; d += 0.1) {
+          tries..add(start - d)..add(start + d);
+        }
+      }
+      for (final a in tries) {
+        final (cx, cy) = _onWall(type, wl, a);
+        if (_fits(type, cx, cy, rot)) {
+          items.add((type: type, cx: cx, cy: cy, rot: rot));
+          return (cx: cx, cy: cy, rot: rot, wall: wl);
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Places [type] centred at ([cx], [cy]); with [search], the nearest
+  /// free spot around it is used if that one is taken.
+  bool free(String type, double cx, double cy, int rot, {bool search = false}) {
+    final f = _foot(type, rot);
+    double clampX(double x) => x.clamp(gap + f.w / 2, max(gap + f.w / 2, w - gap - f.w / 2)).toDouble();
+    double clampY(double y) => y.clamp(gap + f.d / 2, max(gap + f.d / 2, h - gap - f.d / 2)).toDouble();
+    final tries = <(double, double)>[(clampX(cx), clampY(cy))];
+    if (search) {
+      for (var r = 0.15; r <= 1.5; r += 0.15) {
+        for (var k = 0; k < 8; k++) {
+          final a = k * pi / 4;
+          tries.add((clampX(cx + cos(a) * r), clampY(cy + sin(a) * r)));
+        }
+      }
+    }
+    for (final (x, y) in tries) {
+      if (_fits(type, x, y, rot)) {
+        items.add((type: type, cx: x, cy: y, rot: rot));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// The wall with the most length not taken by a doorway.
+  String freestWall(List<String> walls) {
+    double free(String wl) {
+      final horizontal = wl == 'top' || wl == 'bottom';
+      final band = switch (wl) {
+        'top' => Rectangle(0.0, 0.0, w, 0.7),
+        'bottom' => Rectangle(0.0, h - 0.7, w, 0.7),
+        'left' => Rectangle(0.0, 0.0, 0.7, h),
+        _ => Rectangle(w - 0.7, 0.0, 0.7, h),
+      };
+      var length = horizontal ? w : h;
+      for (final z in keepClear) {
+        final x = band.intersection(z);
+        if (x != null) length -= horizontal ? x.width : x.height;
+      }
+      return length;
+    }
+
+    return walls.reduce((a, b) => free(b) > free(a) + 0.01 ? b : a);
+  }
+
+  /// An item the AI located in the photo: kept where it was seen, but
+  /// snapped flush to the wall its back faces when it's close to it.
+  void detected(DetectedFurniture d) {
+    final rot = d.rotation % 360;
+    final f = _foot(d.type, rot);
+    var cx = d.relX * w;
+    var cy = d.relY * h;
+    const snap = 0.6;
+    switch (rot) {
+      case 0:
+        if (cy - f.d / 2 < snap) cy = gap + f.d / 2;
+      case 90:
+        if (w - (cx + f.w / 2) < snap) cx = w - gap - f.w / 2;
+      case 180:
+        if (h - (cy + f.d / 2) < snap) cy = h - gap - f.d / 2;
+      case 270:
+        if (cx - f.w / 2 < snap) cx = gap + f.w / 2;
+    }
+    free(d.type, cx, cy, rot, search: true);
+  }
+
+  List<FurniturePlacement> build() => items
+      .map((i) => FurniturePlacement(
+            furnitureId: _uuid.v4(),
+            icon: i.type,
+            relX: i.cx / w,
+            relY: i.cy / h,
+            rotation: i.rot,
+          ))
+      .toList();
+}

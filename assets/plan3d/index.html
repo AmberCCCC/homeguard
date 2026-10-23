@@ -1,0 +1,552 @@
+<!doctype html>
+<!--
+  HomeGuard AI -- 3D floor plan view (Use Cases 4.3.8-4.3.12).
+
+  Rendered with Three.js, modelled on the open-source house-planner
+  project's 3D view (MIT): extruded walls with door/window openings,
+  a dark plinth, grey floors on a lawn, Kenney "Furniture Kit" models
+  (CC0) fitted to each item's real size, and section heights
+  (Full / 1 m / Floor). Hazard and appliance markers float over their
+  exact positions; tapping a hazard shows its details.
+
+  The Flutter app sends the scene (all in metres) with
+  window.hgSetScene(scene) or postMessage({type: 'hg-scene', scene}).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>HomeGuard 3D Plan</title>
+<style>
+  :root {
+    --ink: #2b2d33; --muted: #8a8f98; --bg: #f3f1ec; --panel: rgba(255,255,255,0.96);
+    --accent: #f26b1d;
+  }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg);
+    font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
+  #app { position: fixed; inset: 0; touch-action: none; }
+  canvas { display: block; }
+  .bar { position: fixed; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; }
+  .seg { pointer-events: auto; display: flex; gap: 2px; padding: 3px; background: var(--panel);
+    border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,0.12); }
+  .seg button { border: 0; background: transparent; color: var(--muted); font: 600 12px/1 inherit;
+    font-family: inherit; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+  .seg button.on { background: #fff; color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,0.14); }
+  .legend { position: fixed; left: 10px; bottom: 10px; background: var(--panel); border-radius: 10px;
+    padding: 7px 10px; font-size: 11px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.12); max-width: calc(100% - 20px); box-sizing: border-box; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .card { position: fixed; right: 10px; bottom: 10px; width: min(300px, calc(100% - 20px)); box-sizing: border-box;
+    background: #fff; border-radius: 12px; padding: 12px 14px; box-shadow: 0 4px 18px rgba(0,0,0,0.18);
+    font-size: 12.5px; line-height: 1.45; display: none; }
+  .card h3 { margin: 0 0 6px; font-size: 14px; }
+  .card .chip { display: inline-block; color: #fff; font-size: 10.5px; font-weight: 700; padding: 2px 8px;
+    border-radius: 99px; margin-bottom: 6px; }
+  .card .rec { color: var(--muted); margin-top: 6px; }
+  .card .x { position: absolute; right: 8px; top: 6px; border: 0; background: none; font-size: 18px;
+    color: var(--muted); cursor: pointer; }
+  .msg { position: fixed; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px;
+    pointer-events: none; text-align: center; padding: 20px; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="app"></div>
+<div class="msg" id="msg">Loading 3D view…</div>
+<div class="bar">
+  <div class="seg" id="views">
+    <button data-v="34" class="on">3/4</button><button data-v="top">Top</button><button data-v="front">Front</button>
+  </div>
+  <div class="seg" id="cuts">
+    <button data-c="full">Full</button><button data-c="1m" class="on">1 m</button><button data-c="floor">Floor</button>
+  </div>
+  <div class="seg" id="toggles">
+    <button data-t="labels" class="on">Labels</button><button data-t="hazards" class="on">Hazards</button>
+  </div>
+</div>
+<div class="legend" id="legend">
+  <span><i style="background:#D64545"></i>Critical</span><span><i style="background:#E2772E"></i>High</span>
+  <span><i style="background:#E4B23A"></i>Moderate</span><span><i style="background:#2E9E5B"></i>Low</span>
+  <span><i style="background:#E4B23A;border-radius:2px"></i>Appliance</span><span><i style="background:#2563EB;border-radius:2px"></i>Escape route</span>
+</div>
+<div class="card" id="card"><button class="x" id="cardx">×</button><div id="cardbody"></div></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ------------------------------------------------------------ setup
+const app = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#f3f1ec');
+const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 500);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI / 2 - 0.05;
+controls.minDistance = 3;
+controls.maxDistance = 120;
+
+scene.add(new THREE.HemisphereLight('#ffffff', '#c9cdbf', 1.25));
+const sun = new THREE.DirectionalLight('#ffffff', 2.1);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.bias = -0.0003;
+sun.shadow.normalBias = 0.02;
+sun.shadow.radius = 5;
+scene.add(sun, sun.target);
+
+const root = new THREE.Group();
+scene.add(root);
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  renderer.domElement.style.width = w + 'px';
+  renderer.domElement.style.height = h + 'px';
+  camera.aspect = w / Math.max(1, h);
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------------------------------------------------------- materials
+// House-planner's "real" furniture palette.
+const FINISH = {
+  wood: ['#c7a582', 0.78], woodDark: ['#7d6150', 0.8], textile: ['#b3aea5', 0.95],
+  textileDark: ['#8e8a83', 0.95], textileBlue: ['#8f9aa1', 0.95], linen: ['#f2f0eb', 0.95],
+  white: ['#eeede9', 0.7], porcelain: ['#f6f6f3', 0.35], metal: ['#c3c6c7', 0.45, 0.35],
+  metalLight: ['#ecedea', 0.5, 0.1], metalMedium: ['#8f9497', 0.5, 0.3], metalDark: ['#4f5458', 0.6, 0.2],
+  glass: ['#d9e4e6', 0.1, 0, 0.35], water: ['#c9dbe0', 0.15], plant: ['#7c9667', 0.9],
+  lamp: ['#f4efe2', 0.8], screen: ['#26282c', 0.3],
+};
+const KENNEY_FINISH = { wood: 'wood', woodDark: 'woodDark', carpet: 'textile', carpetDarker: 'textileDark',
+  carpetBlue: 'textileBlue', carpetWhite: 'linen', metal: 'metal', metalLight: 'metalLight',
+  metalMedium: 'metalMedium', metalDark: 'metalDark', glass: 'glass', _defaultMat: 'porcelain',
+  plant: 'plant', lamp: 'lamp', fur: 'textile' };
+const matCache = new Map();
+function finish(name) {
+  if (matCache.has(name)) return matCache.get(name);
+  const [color, roughness, metalness = 0, opacity] = FINISH[name] ?? FINISH.white;
+  const m = new THREE.MeshStandardMaterial({ color, roughness, metalness,
+    transparent: opacity !== undefined, opacity: opacity ?? 1, depthWrite: opacity === undefined });
+  matCache.set(name, m);
+  return m;
+}
+const mat = (color, roughness = 0.95, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness, ...extra });
+const M = {
+  ground: mat('#8d9f5d', 1), plinth: mat('#2c2f33', 1), floor: mat('#cfccc6', 0.95),
+  wall: mat('#eceae6', 0.95), wallCut: mat('#2b2d33', 1), wallTop: mat('#d9d6cf', 1),
+  glass: mat('#9fc3d6', 0.05, { transparent: true, opacity: 0.45, depthWrite: false, metalness: 0.2 }),
+  frame: mat('#3b3f45', 0.6), door: mat('#2f3439', 0.6), route: mat('#2563eb', 0.6),
+};
+
+// ------------------------------------------------------------- models
+const MODELS = {
+  'bed-1600': 'bedDouble', 'bed-900': 'bedSingle', nightstand: ['cabinetBedDrawer', 'wood'],
+  sofa: 'loungeSofa', armchair: 'loungeChair', 'coffee-table': ['tableCoffee', 'wood'],
+  'tv-stand': ['cabinetTelevision', 'wood'], tv: 'televisionModern', plant: 'pottedPlant',
+  'kitchen-base': ['kitchenCabinet', 'wood'], 'kitchen-sink': ['kitchenSink', 'wood'],
+  stove: ['kitchenStove', 'wood'], fridge: 'kitchenFridgeLarge', table: ['table', 'wood'],
+  chair: ['chair', 'wood'], toilet: 'toilet', washbasin: 'bathroomSink', bathtub: 'bathtub',
+  shower: 'shower', washer: 'washer', desk: ['desk', 'wood'], 'office-chair': 'chairDesk',
+};
+const loader = new GLTFLoader();
+const gltfCache = new Map();
+function modelUrl(file) {
+  const inline = window.__HG_MODELS__ && window.__HG_MODELS__[file + '.glb'];
+  return inline || ('models/' + file + '.glb');
+}
+function loadModel(file) {
+  if (!gltfCache.has(file)) {
+    gltfCache.set(file, new Promise((res) => loader.load(modelUrl(file), (g) => res(g), undefined, () => res(null))));
+  }
+  return gltfCache.get(file);
+}
+
+/** A model scaled to exactly w x h x d metres, base on y = 0, centred. */
+function fitted(file, w, h, d, primary) {
+  const holder = new THREE.Group();
+  const placeholder = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), finish('white'));
+  placeholder.position.y = h / 2;
+  holder.add(placeholder);
+  loadModel(file).then((g) => {
+    if (!g) return;
+    const inner = g.scene.clone(true);
+    inner.traverse((o) => {
+      if (!o.isMesh) return;
+      const swap = (m) => {
+        const f = KENNEY_FINISH[m.name] ?? 'white';
+        return finish(primary && (f === 'wood' || f === 'textile') ? primary : f);
+      };
+      o.material = Array.isArray(o.material) ? o.material.map(swap) : swap(o.material);
+      o.castShadow = true; o.receiveShadow = true;
+    });
+    const box = new THREE.Box3().setFromObject(inner);
+    const size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+    const wrap = new THREE.Group();
+    inner.position.set(-c.x, -c.y + size.y / 2, -c.z);
+    wrap.add(inner);
+    wrap.scale.set(w / (size.x || 1), h / (size.y || 1), d / (size.z || 1));
+    holder.remove(placeholder);
+    holder.add(wrap);
+  });
+  return holder;
+}
+
+function box(w, h, d, material, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y + h / 2, z);
+  m.castShadow = true; m.receiveShadow = true;
+  return m;
+}
+
+function furniture(f) {
+  const { type, w, d, h } = f;
+  const g = new THREE.Group();
+  const spec = MODELS[type];
+  if (type === 'dining-4') {
+    const reach = 0.52 - 0.12, td = Math.max(0.6, d - 2 * reach);
+    g.add(fitted('table', w, h, td, 'wood'));
+    const yTop = -td / 2 - reach + 0.26;
+    for (let i = 0; i < 2; i++) {
+      const x = -w / 2 + (w / 2) * (i + 0.5);
+      for (const [z, rot] of [[yTop, 0], [-yTop, 180]]) {
+        const c = fitted('chair', 0.45, 0.9, 0.52, 'wood');
+        c.position.set(x, 0, z); c.rotation.y = -rot * Math.PI / 180;
+        g.add(c);
+      }
+    }
+  } else if (type === 'tv-stand') {
+    const standH = Math.min(0.52, h * 0.4), tvW = Math.min(w * 0.85, 1.45);
+    g.add(fitted('cabinetTelevision', w, standH, d, 'wood'));
+    const tv = fitted('televisionModern', tvW, Math.min(h - standH, tvW * 0.6), 0.22);
+    tv.position.set(0, standH, -d / 2 + 0.14);
+    g.add(tv);
+  } else if (spec) {
+    const [file, primary] = Array.isArray(spec) ? spec : [spec];
+    g.add(fitted(file, w, h, d, primary));
+  } else if (type === 'wardrobe' || type === 'dresser') {
+    g.add(box(w, h, d, finish('wood')));
+    g.add(box(0.01, h * 0.9, 0.02, finish('woodDark'), 0, h * 0.05, d / 2));
+  } else if (type === 'bookcase') {
+    g.add(box(w, h, d, finish('woodDark')));
+  } else if (type === 'dishwasher') {
+    g.add(box(w, h - 0.04, d, finish('white')));
+    g.add(box(w, 0.04, d, finish('metalDark'), 0, h - 0.04));
+    g.add(box(w * 0.9, 0.05, 0.02, finish('metal'), 0, h - 0.2, d / 2));
+  } else {
+    g.add(box(w, h, d, finish('white')));
+  }
+  g.position.set(f.x, 0, f.z);
+  g.rotation.y = -f.rot * Math.PI / 180;
+  return g;
+}
+
+// ----------------------------------------------------------- sprites
+function textSprite(text, { bg = 'rgba(255,255,255,0.95)', color = '#2b2d33', size = 34, bold = 600, height = 0.32 } = {}) {
+  const c = document.createElement('canvas'), ctx = c.getContext('2d');
+  ctx.font = `${bold} ${size}px Inter, system-ui, sans-serif`;
+  const tw = ctx.measureText(text).width;
+  c.width = Math.ceil(tw + size * 0.9); c.height = Math.ceil(size * 1.6);
+  ctx.font = `${bold} ${size}px Inter, system-ui, sans-serif`;
+  ctx.fillStyle = bg;
+  const r = c.height * 0.3;
+  ctx.beginPath(); ctx.roundRect(0, 0, c.width, c.height, r); ctx.fill();
+  ctx.fillStyle = color; ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
+  ctx.fillText(text, c.width / 2, c.height / 2 + 1);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  s.scale.set(height * c.width / c.height, height, 1);
+  s.renderOrder = 10;
+  return s;
+}
+function pinSprite(color, glyph) {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.beginPath(); ctx.arc(64, 68, 54, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(64, 64, 54, 0, 7); ctx.fill();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(64, 64, 45, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = '900 64px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(glyph, 64, 68);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  s.renderOrder = 11;
+  return s;
+}
+
+// ------------------------------------------------------------ building
+const state = { scene: null, cut: '1m', view: '34', labels: true, hazards: true, fittedKey: null };
+const pickables = [];
+let labelGroup = new THREE.Group(), markerGroup = new THREE.Group();
+
+function wallHeight() { return state.cut === 'full' ? 2.7 : state.cut === '1m' ? 1.0 : 0.12; }
+
+function buildWalls(walls) {
+  const H = wallHeight();
+  const top = state.cut === 'full' ? M.wallTop : M.wallCut;
+  const mats = [M.wall, M.wall, top, M.wall, M.wall, M.wall];
+  const g = new THREE.Group();
+  for (const w of walls) {
+    const vertical = Math.abs(w.ax - w.bx) < 1e-6;
+    const from = vertical ? w.az : w.ax, to = vertical ? w.bz : w.bx;
+    const centre = vertical ? w.ax : w.az;
+    const piece = (s, e, y0, y1, material = mats) => {
+      if (e - s < 0.005 || y1 - y0 < 0.005) return;
+      const len = e - s, mid = (s + e) / 2;
+      const geo = vertical ? new THREE.BoxGeometry(w.t, y1 - y0, len) : new THREE.BoxGeometry(len, y1 - y0, w.t);
+      const m = new THREE.Mesh(geo, material);
+      m.position.set(vertical ? centre : mid, (y0 + y1) / 2, vertical ? mid : centre);
+      m.castShadow = true; m.receiveShadow = true;
+      g.add(m);
+    };
+    const ops = [...w.openings].sort((a, b) => a.s - b.s);
+    let s = from;
+    for (const o of ops) {
+      piece(s, o.s, 0, H);
+      if (o.door) {
+        piece(o.s, o.e, 2.1, H);
+        const hD = Math.min(2.08, H);
+        const leafW = o.e - o.s;
+        if (o.ext) {
+          // Closed front door.
+          const leaf = vertical ? box(0.05, hD, leafW, M.door) : box(leafW, hD, 0.05, M.door);
+          leaf.position.x = vertical ? w.edge + o.sx * 0.06 : (o.s + o.e) / 2;
+          leaf.position.z = vertical ? (o.s + o.e) / 2 : w.edge + o.sz * 0.06;
+          g.add(leaf);
+        } else {
+          // Interior door standing open against its swing side.
+          const hingeA = vertical ? [w.edge, o.s] : [o.s, w.edge];
+          const leaf = box(0.04, hD, 0.04, M.door);
+          leaf.geometry = new THREE.BoxGeometry(
+            o.sx !== 0 ? leafW : 0.04, hD, o.sz !== 0 ? leafW : 0.04);
+          leaf.position.set(hingeA[0] + o.sx * leafW / 2, hD / 2, hingeA[1] + o.sz * leafW / 2);
+          g.add(leaf);
+        }
+      } else {
+        piece(o.s, o.e, 0, Math.min(0.9, H));
+        piece(o.s, o.e, 2.1, H);
+        if (H > 0.9) {
+          const gh = Math.min(2.1, H) - 0.9;
+          const pane = vertical
+            ? new THREE.Mesh(new THREE.BoxGeometry(0.03, gh, o.e - o.s), M.glass)
+            : new THREE.Mesh(new THREE.BoxGeometry(o.e - o.s, gh, 0.03), M.glass);
+          pane.position.set(vertical ? centre : (o.s + o.e) / 2, 0.9 + gh / 2, vertical ? (o.s + o.e) / 2 : centre);
+          g.add(pane);
+          const sill = vertical ? box(w.t + 0.06, 0.03, o.e - o.s, M.frame) : box(o.e - o.s, 0.03, w.t + 0.06, M.frame);
+          sill.position.x = vertical ? centre : (o.s + o.e) / 2;
+          sill.position.z = vertical ? (o.s + o.e) / 2 : centre;
+          sill.position.y = 0.88;
+          g.add(sill);
+        }
+      }
+      s = Math.max(s, o.e);
+    }
+    piece(s, to, 0, H);
+  }
+  return g;
+}
+
+function rebuild() {
+  const data = state.scene;
+  root.clear();
+  pickables.length = 0;
+  if (!data || !data.rooms.length) { document.getElementById('msg').textContent = 'No rooms to show yet.'; return; }
+  document.getElementById('msg').style.display = 'none';
+
+  const minX = Math.min(...data.rooms.map((r) => r.x)), maxX = Math.max(...data.rooms.map((r) => r.x + r.w));
+  const minZ = Math.min(...data.rooms.map((r) => r.z)), maxZ = Math.max(...data.rooms.map((r) => r.z + r.d));
+  const cx = (minX + maxX) / 2, cz = (minZ + maxZ) / 2, span = Math.max(maxX - minX, maxZ - minZ);
+
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(span * 6 + 40, span * 6 + 40), M.ground);
+  ground.rotation.x = -Math.PI / 2; ground.position.set(cx, -0.15, cz); ground.receiveShadow = true;
+  root.add(ground);
+
+  const PL = 0.15;
+  for (const r of data.rooms) {
+    const p = box(r.w + 0.6, PL, r.d + 0.6, M.plinth, r.x + r.w / 2, -PL, r.z + r.d / 2);
+    p.castShadow = false;
+    root.add(p);
+    const f = new THREE.Mesh(new THREE.PlaneGeometry(r.w, r.d), M.floor);
+    f.rotation.x = -Math.PI / 2; f.position.set(r.x + r.w / 2, 0.002, r.z + r.d / 2); f.receiveShadow = true;
+    root.add(f);
+  }
+  root.add(buildWalls(data.walls));
+  for (const f of data.furniture) root.add(furniture(f));
+
+  // Escape route: flat green ribbons on the floor with arrow heads.
+  for (const path of data.route || []) {
+    for (let i = 0; i < path.length - 1; i++) {
+      const [ax, az] = path[i], [bx, bz] = path[i + 1];
+      const len = Math.hypot(bx - ax, bz - az);
+      if (len < 0.01) continue;
+      const seg = new THREE.Mesh(new THREE.BoxGeometry(len, 0.02, 0.12), M.route);
+      seg.position.set((ax + bx) / 2, 0.02, (az + bz) / 2);
+      seg.rotation.y = -Math.atan2(bz - az, bx - ax);
+      root.add(seg);
+      if (len > 0.8) {
+        const cone = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.36, 12), M.route);
+        cone.rotation.z = -Math.PI / 2;
+        const holder = new THREE.Group();
+        holder.add(cone);
+        holder.position.set(ax + (bx - ax) * 0.55, 0.06, az + (bz - az) * 0.55);
+        holder.rotation.y = -Math.atan2(bz - az, bx - ax);
+        root.add(holder);
+      }
+    }
+  }
+  if (data.exit) {
+    const s = textSprite('EXIT', { bg: '#2563eb', color: '#fff', bold: 800, height: 0.34 });
+    s.position.set(data.exit[0], 0.5, data.exit[1]);
+    root.add(s);
+  }
+
+  // Room labels.
+  labelGroup = new THREE.Group();
+  for (const r of data.rooms) {
+    const s = textSprite(`${r.name} · ${r.area.toFixed(1)} m²`, { height: 0.3 });
+    s.position.set(r.x + r.w / 2, 0.15, r.z + r.d / 2);
+    s.material.depthTest = true;
+    labelGroup.add(s);
+  }
+  labelGroup.visible = state.labels;
+  root.add(labelGroup);
+
+  // Hazard + appliance markers, always visible, above their exact spot.
+  markerGroup = new THREE.Group();
+  for (const h of data.hazards) {
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.22, 0.34, 32),
+      new THREE.MeshBasicMaterial({ color: h.color, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }));
+    ring.rotation.x = -Math.PI / 2; ring.position.set(h.x, 0.03, h.z);
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(0.22, 32),
+      new THREE.MeshBasicMaterial({ color: h.color, transparent: true, opacity: 0.25, depthWrite: false }));
+    disc.rotation.x = -Math.PI / 2; disc.position.set(h.x, 0.031, h.z);
+    const top = h.top ?? 1.6;
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, top, 6),
+      new THREE.MeshBasicMaterial({ color: h.color }));
+    stem.position.set(h.x, top / 2, h.z);
+    const pin = pinSprite(h.color, '!');
+    pin.scale.set(0.5, 0.5, 1);
+    pin.position.set(h.x, top + 0.2, h.z);
+    pin.userData = { hazard: h };
+    pickables.push(pin);
+    markerGroup.add(ring, disc, stem, pin);
+  }
+  for (const a of data.appliances) {
+    const pin = pinSprite('#E4B23A', '⚡');
+    pin.scale.set(0.36, 0.36, 1);
+    pin.position.set(a.x, 1.25, a.z);
+    pin.userData = { appliance: a };
+    pickables.push(pin);
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.01, 0.01, 1.1, 6),
+      new THREE.MeshBasicMaterial({ color: '#E4B23A' }));
+    stem.position.set(a.x, 0.55, a.z);
+    markerGroup.add(pin, stem);
+  }
+  markerGroup.visible = state.hazards;
+  root.add(markerGroup);
+
+  // Sun + shadows sized to the house.
+  sun.position.set(cx + span * 0.7 + 6, span * 1.1 + 12, cz + span * 0.45 + 4);
+  sun.target.position.set(cx, 0, cz);
+  const sc = sun.shadow.camera, ext = span * 0.9 + 4;
+  sc.left = -ext; sc.right = ext; sc.top = ext; sc.bottom = -ext; sc.near = 1; sc.far = span * 4 + 60;
+  sc.updateProjectionMatrix();
+
+  const key = `${minX.toFixed(1)}|${maxX.toFixed(1)}|${minZ.toFixed(1)}|${maxZ.toFixed(1)}`;
+  if (state.fittedKey !== key) {
+    state.fittedKey = key;
+    state.bounds = { cx, cz, span };
+    setView(state.view);
+  }
+}
+
+function setView(v) {
+  state.view = v;
+  const b = state.bounds;
+  if (!b) return;
+  const dist = b.span * 1.55 + 6;
+  controls.target.set(b.cx, 0, b.cz);
+  if (v === 'top') camera.position.set(b.cx, dist * 1.25, b.cz + 0.01);
+  else if (v === 'front') camera.position.set(b.cx, dist * 0.32, b.cz + dist * 1.05);
+  else camera.position.set(b.cx - dist * 0.62, dist * 0.82, b.cz + dist * 0.7);
+  controls.update();
+  document.querySelectorAll('#views button').forEach((b2) => b2.classList.toggle('on', b2.dataset.v === v));
+}
+
+// --------------------------------------------------------------- UI
+document.querySelectorAll('#views button').forEach((b) => b.onclick = () => setView(b.dataset.v));
+document.querySelectorAll('#cuts button').forEach((b) => b.onclick = () => {
+  state.cut = b.dataset.c;
+  document.querySelectorAll('#cuts button').forEach((x) => x.classList.toggle('on', x === b));
+  rebuild();
+});
+document.querySelectorAll('#toggles button').forEach((b) => b.onclick = () => {
+  state[b.dataset.t] = !state[b.dataset.t];
+  b.classList.toggle('on', state[b.dataset.t]);
+  labelGroup.visible = state.labels;
+  markerGroup.visible = state.hazards;
+});
+
+const card = document.getElementById('card'), cardBody = document.getElementById('cardbody');
+document.getElementById('cardx').onclick = () => card.style.display = 'none';
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+function showHazard(h) {
+  cardBody.innerHTML = `<span class="chip" style="background:${esc(h.color)}">${esc(h.severity)}</span>
+    <h3>${esc(h.title)}</h3><div>${esc(h.desc)}</div>
+    <div class="rec"><b>Recommendation:</b> ${esc(h.rec)}</div>
+    <div class="rec">${esc(h.room)}${h.anchor ? ' · near ' + esc(h.anchor) : ''}</div>`;
+  card.style.display = 'block';
+}
+function showAppliance(a) {
+  cardBody.innerHTML = `<h3>${esc(a.title)}</h3><div>${esc(a.sub)}</div>`;
+  card.style.display = 'block';
+}
+
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+let down = null;
+renderer.domElement.addEventListener('pointerdown', (e) => down = [e.clientX, e.clientY]);
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6) return;
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  if (!markerGroup.visible) return;
+  const hit = ray.intersectObjects(pickables, false)[0];
+  if (hit?.object.userData.hazard) showHazard(hit.object.userData.hazard);
+  else if (hit?.object.userData.appliance) showAppliance(hit.object.userData.appliance);
+});
+
+// ---------------------------------------------------- data from Flutter
+window.hgSetScene = (data) => {
+  if (typeof data === 'string') data = JSON.parse(data);
+  state.scene = data;
+  rebuild();
+};
+window.addEventListener('message', (e) => {
+  if (e.data && e.data.type === 'hg-scene') window.hgSetScene(e.data.scene);
+});
+if (window.__HG_SCENE__) window.hgSetScene(window.__HG_SCENE__);
+if (window.parent !== window) window.parent.postMessage({ type: 'hg-ready' }, '*');
+
+renderer.setAnimationLoop(() => {
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,486 @@
+// Unit tests for the AI Floor Plan grid layout (Use Case 4.3.8) and the
+// AI Escape Planner's BFS pathfinding over the room adjacency graph (Use
+// Case 4.3.11). Pure Dart, no Firebase dependency -- see
+// safety_scoring_service_test.dart for why these tests avoid Firebase.
+
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:homeguard_ai/models/models.dart';
+import 'package:homeguard_ai/services/ai_vision_service.dart';
+import 'package:homeguard_ai/services/escape_route_service.dart';
+import 'package:homeguard_ai/services/floor_plan_service.dart';
+import 'package:homeguard_ai/services/furniture_catalog.dart';
+
+void main() {
+  group('FloorPlanService.generateGridLayout', () {
+    test('lays out one room per input, all within canvas bounds', () {
+      final inputs = [
+        FloorPlanGeneratorInput(roomType: 'Kitchen', imageBytes: Uint8List(0)),
+        FloorPlanGeneratorInput(roomType: 'Bedroom', imageBytes: Uint8List(0)),
+        FloorPlanGeneratorInput(roomType: 'Living Room', imageBytes: Uint8List(0)),
+        FloorPlanGeneratorInput(roomType: 'Bathroom', imageBytes: Uint8List(0)),
+      ];
+      final rooms = FloorPlanService.generateGridLayout(
+        planId: 'plan-1',
+        householdId: 'house-1',
+        rooms: inputs,
+      );
+
+      // The four photographed rooms come first, in input order (any
+      // storage cupboard the generator adds follows them).
+      expect(rooms.take(4).map((r) => r.roomType).toList(),
+          ['Kitchen', 'Bedroom', 'Living Room', 'Bathroom']);
+      for (final r in rooms) {
+        expect(r.householdId, 'house-1');
+        expect(r.x, greaterThanOrEqualTo(0));
+        expect(r.y, greaterThanOrEqualTo(0));
+        expect(r.x + r.width, lessThanOrEqualTo(kCanvasWidth));
+        expect(r.y + r.height, lessThanOrEqualTo(kCanvasHeight));
+        // Every photographed room is seeded with its room-type's furniture
+        // template (Use Case 4.3.9), editable afterwards; the hallway
+        // stays clear.
+        if (r.roomType != FloorPlanService.kHallway) expect(r.furniture, isNotEmpty);
+      }
+    });
+
+    test('empty input produces no rooms', () {
+      expect(FloorPlanService.generateGridLayout(
+          planId: 'p', householdId: 'h', rooms: []), isEmpty);
+    });
+  });
+
+  group('Generated layout accuracy', () {
+    List<Room> house() => FloorPlanService.generateGridLayout(
+          planId: 'p',
+          householdId: 'h',
+          rooms: [
+            for (final t in ['Living Room', 'Kitchen', 'Bedroom', 'Bathroom', 'Bedroom'])
+              FloorPlanGeneratorInput(roomType: t, imageBytes: Uint8List(0)),
+          ],
+        );
+
+    test('rooms are packed so neighbours share walls, without overlapping', () {
+      final rooms = house();
+      final doors = FloorPlanService.computeDoors(rooms);
+      for (final r in rooms) {
+        expect(doors.any((d) => d.roomAId == r.roomId || d.roomBId == r.roomId), isTrue,
+            reason: '${r.roomType} should touch a neighbour');
+      }
+      for (var i = 0; i < rooms.length; i++) {
+        for (var j = i + 1; j < rooms.length; j++) {
+          final a = rooms[i], b = rooms[j];
+          final ox = min(a.x + a.width, b.x + b.width) - max(a.x, b.x);
+          final oy = min(a.y + a.height, b.y + b.height) - max(a.y, b.y);
+          expect(ox <= 0.01 || oy <= 0.01, isTrue);
+        }
+      }
+    });
+
+    test('room sizes are realistic and furniture is to scale inside the room', () {
+      for (final r in house()) {
+        if (r.roomType != FloorPlanService.kHallway) {
+          expect(r.width / kPxPerMeter, inInclusiveRange(1.0, 8.05));
+          expect(r.height / kPxPerMeter, inInclusiveRange(1.0, 5.6));
+        }
+        final rects = r.furniture.map((f) => FloorPlanService.furnitureRect(r, f)).toList();
+        for (final q in rects) {
+          expect(q.left, greaterThanOrEqualTo(r.x - 0.01));
+          expect(q.top, greaterThanOrEqualTo(r.y - 0.01));
+          expect(q.left + q.width, lessThanOrEqualTo(r.x + r.width + 0.01));
+          expect(q.top + q.height, lessThanOrEqualTo(r.y + r.height + 0.01));
+        }
+        for (var i = 0; i < rects.length; i++) {
+          for (var j = i + 1; j < rects.length; j++) {
+            final x = rects[i].intersection(rects[j]);
+            expect(x == null || x.width < 1 || x.height < 1, isTrue,
+                reason: '${r.roomType}: ${r.furniture[i].icon} overlaps ${r.furniture[j].icon}');
+          }
+        }
+      }
+    });
+
+    test('kitchen gets its appliances against a wall', () {
+      final kitchen = house().firstWhere((r) => r.roomType == 'Kitchen');
+      expect(kitchen.furniture.map((f) => f.icon).toSet(),
+          containsAll(['stove', 'kitchen-sink', 'fridge']));
+      final stove = kitchen.furniture.firstWhere((f) => f.icon == 'stove');
+      final rect = FloorPlanService.furnitureRect(kitchen, stove);
+      final toWall = [
+        rect.top - kitchen.y,
+        kitchen.y + kitchen.height - (rect.top + rect.height),
+        rect.left - kitchen.x,
+        kitchen.x + kitchen.width - (rect.left + rect.width),
+      ].reduce(min);
+      expect(toWall, lessThan(0.15 * kPxPerMeter));
+    });
+
+    test('doors are placed where furniture does not block them', () {
+      final rooms = house();
+      final front = FloorPlanService.exteriorDoorFor(rooms);
+      expect(front, isNotNull);
+      expect(front!.roomBId, isNull);
+      final byId = {for (final r in rooms) r.roomId: r};
+      for (final d in [...FloorPlanService.computeDoors(rooms), front]) {
+        final a = byId[d.roomAId]!;
+        final p = FloorPlanService.doorPosition(a, d);
+        final n = FloorPlanService.inwardNormal(d.side);
+        final probe = Point(p.x + n.x * 0.4 * kPxPerMeter, p.y + n.y * 0.4 * kPxPerMeter);
+        final blocked = a.furniture
+            .any((f) => FloorPlanService.furnitureRect(a, f).containsPoint(probe));
+        expect(blocked, isFalse, reason: 'door on ${a.roomType} ${d.side} is blocked');
+      }
+    });
+
+    test('outside walls get windows and every door cuts an opening', () {
+      final rooms = house();
+      final doors = [
+        ...FloorPlanService.computeDoors(rooms),
+        FloorPlanService.exteriorDoorFor(rooms)!,
+      ];
+      final walls = FloorPlanService.buildWalls(rooms, doors);
+      expect(walls.where((w) => w.exterior), isNotEmpty);
+      expect(walls.where((w) => !w.exterior), isNotEmpty);
+      final openings = walls.expand((w) => w.openings).toList();
+      expect(openings.where((o) => o.isDoor).length, doors.length);
+      expect(openings.where((o) => !o.isDoor), isNotEmpty);
+    });
+
+    test('AI-detected furniture is kept where it was seen, snapped to its wall', () {
+      final room = FloorPlanService.generateGridLayout(
+        planId: 'p',
+        householdId: 'h',
+        rooms: [
+          FloorPlanGeneratorInput(
+            roomType: 'Bedroom',
+            imageBytes: Uint8List(0),
+            layout: RoomLayoutResult(widthM: 4, depthM: 4, furniture: [
+              DetectedFurniture(type: 'bed-900', relX: 0.2, relY: 0.4, rotation: 270),
+              DetectedFurniture(type: 'wardrobe', relX: 0.7, relY: 0.1, rotation: 0),
+            ]),
+          ),
+        ],
+      ).single;
+      expect(room.furniture.map((f) => f.icon), ['bed-900', 'wardrobe']);
+      final bed = room.furniture.first;
+      expect(bed.rotation, 270);
+      final rect = FloorPlanService.furnitureRect(room, bed);
+      expect(rect.left - room.x, lessThan(0.1 * kPxPerMeter));
+      expect(bed.relY, closeTo(0.4, 0.01));
+      expect(room.furniture.last.relX, closeTo(0.7, 0.01));
+    });
+  });
+
+  group('Realistic floor plan zoning', () {
+    ({List<Room> rooms, List<Door> doors}) layout(List<String> types,
+            {Map<String, RoomLayoutResult> ai = const {}}) =>
+        FloorPlanService.generateLayout(planId: 'p', householdId: 'h', rooms: [
+          for (final t in types)
+            FloorPlanGeneratorInput(roomType: t, imageBytes: Uint8List(0), layout: ai[t]),
+        ]);
+    double area(Room r) => (r.width / kPxPerMeter) * (r.height / kPxPerMeter);
+    bool joined(List<Door> doors, Room a, Room b) => doors.any((d) =>
+        (d.roomAId == a.roomId && d.roomBId == b.roomId) ||
+        (d.roomAId == b.roomId && d.roomBId == a.roomId));
+    Room room(List<Room> rooms, String type) => rooms.firstWhere((r) => r.roomType == type);
+
+    test('bathroom stays a realistic size even when its photo says otherwise', () {
+      // The case from the bug report: a lone bathroom used to be stretched
+      // across the whole house (30 m2), and AI estimates were trusted as-is.
+      final l = layout(['Bedroom', 'Kitchen', 'Living Room', 'Bathroom'],
+          ai: {'Bathroom': RoomLayoutResult(widthM: 11, depthM: 6)});
+      final bath = room(l.rooms, 'Bathroom');
+      expect(bath.width / kPxPerMeter, lessThanOrEqualTo(2.81));
+      expect(area(bath), lessThan(13));
+      for (final t in ['Bedroom', 'Kitchen']) {
+        expect(area(room(l.rooms, t)), lessThan(23), reason: '$t is too big');
+      }
+    });
+
+    test('usual apartment: bathroom right of the bedroom, living room below, kitchen right of it', () {
+      final l = layout(['Bedroom', 'Kitchen', 'Living Room', 'Bathroom']);
+      final bed = room(l.rooms, 'Bedroom');
+      final bath = room(l.rooms, 'Bathroom');
+      final living = room(l.rooms, 'Living Room');
+      final kitchen = room(l.rooms, 'Kitchen');
+      expect(l.rooms.any((r) => r.roomType == FloorPlanService.kHallway), isFalse);
+
+      expect(bath.y, closeTo(bed.y, 0.5));
+      expect(bath.x, closeTo(bed.x + bed.width, 0.5));
+      expect(living.y, closeTo(bed.y + bed.height, 0.5));
+      expect(living.x, closeTo(bed.x, 0.5));
+      expect(kitchen.y, closeTo(living.y, 0.5));
+      expect(kitchen.x, closeTo(living.x + living.width, 0.5));
+
+      // Bedroom, bathroom and kitchen open into the living room; the front
+      // door is the living room's; no bathroom/bedroom door into the kitchen.
+      expect(joined(l.doors, bed, living), isTrue);
+      expect(joined(l.doors, bath, living), isTrue);
+      expect(joined(l.doors, kitchen, living), isTrue);
+      expect(joined(l.doors, bath, kitchen), isFalse);
+      expect(joined(l.doors, bed, kitchen), isFalse);
+      expect(l.doors.where((d) => d.roomBId == null).single.roomAId, living.roomId);
+    });
+
+    test('two bedrooms share the bathroom between them, all opening into the living room', () {
+      final l = layout(['Living Room', 'Kitchen', 'Bedroom', 'Bedroom', 'Bathroom']);
+      final living = room(l.rooms, 'Living Room');
+      final back = l.rooms.where((r) => r.y + r.height <= living.y + 0.5).toList()
+        ..sort((a, b) => a.x.compareTo(b.x));
+      expect(back.map((r) => r.roomType).take(3), ['Bedroom', 'Bathroom', 'Bedroom']);
+      for (final r in back.where((r) => r.roomType != FloorPlanService.kStorage)) {
+        expect(joined(l.doors, r, living), isTrue, reason: '${r.roomType} opens into the living room');
+      }
+    });
+
+    test('every room can be reached through a door', () {
+      for (final types in [
+        ['Bedroom', 'Kitchen', 'Living Room', 'Bathroom'],
+        ['Living Room', 'Kitchen', 'Bedroom', 'Bedroom', 'Bathroom', 'Other'],
+        ['Bedroom', 'Bedroom', 'Bedroom', 'Bathroom', 'Kitchen', 'Living Room'],
+      ]) {
+        final l = layout(types);
+        for (final r in l.rooms) {
+          expect(l.doors.any((d) => d.roomAId == r.roomId || d.roomBId == r.roomId), isTrue,
+              reason: '${r.roomType} in $types has no door');
+        }
+      }
+    });
+
+    test('bigger homes get a hallway every room opens onto', () {
+      final l = layout(['Bedroom', 'Bedroom', 'Bedroom', 'Bathroom', 'Kitchen', 'Living Room']);
+      final hall = room(l.rooms, FloorPlanService.kHallway);
+      for (final r in l.rooms.where((r) => r != hall && r.roomType != FloorPlanService.kStorage)) {
+        expect(joined(l.doors, r, hall), isTrue, reason: '${r.roomType} has a hallway door');
+      }
+      final kitchen = room(l.rooms, 'Kitchen');
+      for (final r in l.rooms.where((r) => r.roomType == 'Bedroom' || r.roomType == 'Bathroom')) {
+        expect(joined(l.doors, r, kitchen), isFalse);
+      }
+      expect(l.doors.where((d) => d.roomBId == null).single.roomAId, hall.roomId);
+    });
+
+    test('the footprint is one clean rectangle', () {
+      for (final types in [
+        ['Bedroom', 'Kitchen', 'Living Room', 'Bathroom'],
+        ['Bedroom', 'Bedroom', 'Bedroom', 'Bathroom', 'Kitchen', 'Living Room'],
+      ]) {
+        final rooms = layout(types).rooms;
+        final w = rooms.map((r) => r.x + r.width).reduce(max) - rooms.map((r) => r.x).reduce(min);
+        final h = rooms.map((r) => r.y + r.height).reduce(max) - rooms.map((r) => r.y).reduce(min);
+        final total = rooms.fold<double>(0, (s, r) => s + r.width * r.height);
+        expect(total, closeTo(w * h, w * h * 0.001), reason: '$types leaves gaps');
+      }
+    });
+
+    test('escape routes go through doors, not through walls', () {
+      final l = layout(['Bedroom', 'Kitchen', 'Living Room', 'Bathroom']);
+      final living = room(l.rooms, 'Living Room');
+      final routes = EscapeRouteService.allRoutesToExit(l.rooms, living.roomId, doors: l.doors);
+      final bed = room(l.rooms, 'Bedroom');
+      final bath = room(l.rooms, 'Bathroom');
+      expect(routes[bed.roomId], [bed.roomId, living.roomId]);
+      expect(routes[bath.roomId], [bath.roomId, living.roomId]);
+    });
+  });
+
+  group('Hazard markers', () {
+    Room kitchen() => FloorPlanService.generateGridLayout(
+          planId: 'p',
+          householdId: 'h',
+          rooms: [FloorPlanGeneratorInput(roomType: 'Kitchen', imageBytes: Uint8List(0))],
+        ).single;
+
+    Hazard hazard(String id, String? anchor, {bool manual = false}) => Hazard(
+          hazardId: id,
+          inspectionId: 'i',
+          householdId: 'h',
+          type: 't',
+          severity: HazardSeverity.high,
+          description: '',
+          recommendation: '',
+          relX: 0.9,
+          relY: 0.9,
+          anchor: anchor,
+          manuallyPlaced: manual,
+        );
+
+    test('are pinned on the object the AI found them next to', () {
+      final room = kitchen();
+      final stove = room.furniture.firstWhere((f) => f.icon == 'stove');
+      final p = FloorPlanService.resolveHazardPositions(
+          room, const [], [hazard('a', 'stove')])['a']!;
+      final rect = FloorPlanService.furnitureRect(room, stove);
+      expect(rect.containsPoint(Point(room.x + p.x * room.width, room.y + p.y * room.height)),
+          isTrue);
+    });
+
+    test('follow their object when it is moved', () {
+      final room = kitchen();
+      final stove = room.furniture.firstWhere((f) => f.icon == 'stove');
+      final before = FloorPlanService.resolveHazardPositions(
+          room, const [], [hazard('a', 'stove')])['a']!;
+      stove.relX += 0.2;
+      final after = FloorPlanService.resolveHazardPositions(
+          room, const [], [hazard('a', 'stove')])['a']!;
+      expect(after.x - before.x, closeTo(0.2, 0.001));
+    });
+
+    test('several on one object are spread out; hand-placed ones stay put', () {
+      final pos = FloorPlanService.resolveHazardPositions(kitchen(), const [],
+          [hazard('a', 'stove'), hazard('b', 'stove'), hazard('c', 'stove', manual: true)]);
+      expect(pos['a'], isNot(equals(pos['b'])));
+      expect(pos['c'], (x: 0.9, y: 0.9));
+    });
+
+    test('fall back to the photo position when the object is missing', () {
+      final pos = FloorPlanService.resolveHazardPositions(
+          kitchen(), const [], [hazard('a', 'bathtub')]);
+      expect(pos['a'], (x: 0.9, y: 0.9));
+    });
+
+    test('old saved furniture keys still resolve to catalog sizes', () {
+      expect(furnitureDef('bed').type, 'bed-1600');
+      expect(furnitureDef('sink').type, 'kitchen-sink');
+    });
+  });
+
+  group('FloorPlanService.computeDoors', () {
+    test('seeds a door only between rooms that share a wall, not a corner',
+        () {
+      // Same 2x2 grid as EscapeRouteService's buildHouse() below: Bedroom
+      // and Living Room only touch at a corner and must not get a door.
+      final rooms = [
+        Room(roomId: 'bedroom', planId: 'p', householdId: 'h',
+            roomType: 'Bedroom', x: 0, y: 0, width: 200, height: 150),
+        Room(roomId: 'kitchen', planId: 'p', householdId: 'h',
+            roomType: 'Kitchen', x: 200, y: 0, width: 200, height: 150),
+        Room(roomId: 'bathroom', planId: 'p', householdId: 'h',
+            roomType: 'Bathroom', x: 0, y: 150, width: 200, height: 150),
+        Room(roomId: 'living', planId: 'p', householdId: 'h',
+            roomType: 'Living Room', x: 200, y: 150, width: 200, height: 150),
+      ];
+      final doors = FloorPlanService.computeDoors(rooms);
+      // Dart's Set doesn't give content equality via == by default, so
+      // compare a canonical "a|b" string per pair instead of nested Sets.
+      String pairKey(String? a, String? b) =>
+          ([a ?? '', b ?? '']..sort()).join('|');
+      final pairs = doors.map((d) => pairKey(d.roomAId, d.roomBId)).toSet();
+
+      expect(pairs, contains(pairKey('bedroom', 'kitchen')));
+      expect(pairs, contains(pairKey('bedroom', 'bathroom')));
+      expect(pairs, contains(pairKey('kitchen', 'living')));
+      expect(pairs, contains(pairKey('bathroom', 'living')));
+      expect(pairs, isNot(contains(pairKey('bedroom', 'living'))));
+      expect(pairs, isNot(contains(pairKey('kitchen', 'bathroom'))));
+    });
+
+    test('a single room has no doors', () {
+      final rooms = [
+        Room(roomId: 'r1', planId: 'p', householdId: 'h',
+            roomType: 'Bedroom', x: 0, y: 0, width: 200, height: 150),
+      ];
+      expect(FloorPlanService.computeDoors(rooms), isEmpty);
+    });
+  });
+
+  group('FloorPlanService.doorPosition', () {
+    test('stays glued to the wall after the room is dragged/resized', () {
+      // Regression test: an earlier version stored a door's canvas x/y at
+      // generation time, so moving or resizing the room afterwards left
+      // the door's drawn position behind on the old wall location.
+      var room = Room(roomId: 'bedroom', planId: 'p', householdId: 'h',
+          roomType: 'Bedroom', x: 0, y: 0, width: 200, height: 150);
+      final door = Door(doorId: 'd1', roomAId: 'bedroom', side: 'right', t: 0.5);
+
+      final before = FloorPlanService.doorPosition(room, door);
+      expect(before.x, 200); // room's right edge
+      expect(before.y, 75); // halfway down its height
+
+      room = Room(roomId: 'bedroom', planId: 'p', householdId: 'h',
+          roomType: 'Bedroom', x: 300, y: 50, width: 400, height: 240);
+      final after = FloorPlanService.doorPosition(room, door);
+      expect(after.x, 700); // still the (moved/resized) room's right edge
+      expect(after.y, 170); // still halfway down its (new) height
+    });
+  });
+
+  group('FloorPlanService.clampToCanvas', () {
+    test('pulls an out-of-bounds room back onto the canvas', () {
+      final room = Room(
+        roomId: 'r1',
+        planId: 'p1',
+        householdId: 'h1',
+        roomType: 'Kitchen',
+        width: 200,
+        height: 150,
+        x: kCanvasWidth + 500,
+        y: -300,
+      );
+      final clamped = FloorPlanService.clampToCanvas(room);
+      expect(clamped.x + clamped.width, lessThanOrEqualTo(kCanvasWidth));
+      expect(clamped.y, greaterThanOrEqualTo(0));
+    });
+  });
+
+  group('EscapeRouteService', () {
+    // A simple 2x2 grid of touching rooms:
+    // [Bedroom ][Kitchen ]
+    // [Bathroom][LivingRm]  <- Living Room nearest the canvas edge (exit)
+    List<Room> buildHouse() => [
+          Room(roomId: 'bedroom', planId: 'p', householdId: 'h',
+              roomType: 'Bedroom', x: 0, y: 0, width: 200, height: 150),
+          Room(roomId: 'kitchen', planId: 'p', householdId: 'h',
+              roomType: 'Kitchen', x: 200, y: 0, width: 200, height: 150),
+          Room(roomId: 'bathroom', planId: 'p', householdId: 'h',
+              roomType: 'Bathroom', x: 0, y: 150, width: 200, height: 150),
+          Room(roomId: 'living', planId: 'p', householdId: 'h',
+              roomType: 'Living Room', x: 200, y: 150, width: 200, height: 150),
+        ];
+
+    test('pickDefaultExit returns a room touching the canvas boundary', () {
+      final rooms = buildHouse();
+      final exitId = EscapeRouteService.pickDefaultExit(rooms);
+      expect(rooms.map((r) => r.roomId), contains(exitId));
+    });
+
+    test('every room has a path to the exit room', () {
+      final rooms = buildHouse();
+      final routes = EscapeRouteService.allRoutesToExit(rooms, 'living');
+
+      expect(routes.keys.toSet(), rooms.map((r) => r.roomId).toSet());
+      for (final entry in routes.entries) {
+        expect(entry.value.last, 'living',
+            reason: '${entry.key}\'s route must end at the exit room');
+        expect(entry.value.first, entry.key);
+      }
+    });
+
+    test('the exit room routes trivially to itself', () {
+      final rooms = buildHouse();
+      final routes = EscapeRouteService.allRoutesToExit(rooms, 'living');
+      expect(routes['living'], ['living']);
+    });
+
+    test('primaryRoute picks the longest path to the exit', () {
+      final rooms = buildHouse();
+      final primary = EscapeRouteService.primaryRoute(rooms, 'living');
+      // Bedroom (diagonally opposite the exit) must take 2+ hops.
+      expect(primary.length, greaterThanOrEqualTo(2));
+      expect(primary.last, 'living');
+    });
+
+    test('a lone disconnected room is still linked to its nearest neighbour',
+        () {
+      final rooms = [
+        ...buildHouse(),
+        Room(roomId: 'attic', planId: 'p', householdId: 'h',
+            roomType: 'Other', x: 900, y: 900, width: 60, height: 60),
+      ];
+      final routes = EscapeRouteService.allRoutesToExit(rooms, 'living');
+      expect(routes.containsKey('attic'), isTrue);
+      expect(routes['attic']!.last, 'living');
+    });
+  });
+}
