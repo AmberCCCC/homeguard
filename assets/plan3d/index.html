@@ -19,8 +19,8 @@
 <title>HomeGuard 3D Plan</title>
 <style>
   :root {
-    --ink: #2b2d33; --muted: #8a8f98; --bg: #f3f1ec; --panel: rgba(255,255,255,0.96);
-    --accent: #f26b1d;
+    --ink: #eceef2; --muted: #8a909c; --bg: #121519; --panel: rgba(34,37,45,0.94);
+    --accent: #d9b45a;
   }
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg);
     font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
@@ -28,16 +28,12 @@
   canvas { display: block; }
   .bar { position: fixed; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none; }
   .seg { pointer-events: auto; display: flex; gap: 2px; padding: 3px; background: var(--panel);
-    border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,0.12); }
+    border-radius: 10px; border: 1px solid rgba(255,255,255,.12); box-shadow: 0 4px 14px rgba(0,0,0,0.4); }
   .seg button { border: 0; background: transparent; color: var(--muted); font: 600 12px/1 inherit;
     font-family: inherit; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
-  .seg button.on { background: #fff; color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,0.14); }
-  .legend { position: fixed; left: 10px; bottom: 10px; background: var(--panel); border-radius: 10px;
-    padding: 7px 10px; font-size: 11px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.12); max-width: calc(100% - 20px); box-sizing: border-box; }
-  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+  .seg button.on { background: rgba(91,155,240,.2); color: var(--ink); box-shadow: inset 0 0 0 1px rgba(91,155,240,.45); }
   .card { position: fixed; right: 10px; bottom: 10px; width: min(300px, calc(100% - 20px)); box-sizing: border-box;
-    background: #fff; border-radius: 12px; padding: 12px 14px; box-shadow: 0 4px 18px rgba(0,0,0,0.18);
+    background: #22252d; color: var(--ink); border: 1px solid rgba(255,255,255,.12); border-radius: 12px; padding: 12px 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
     font-size: 12.5px; line-height: 1.45; display: none; }
   .card h3 { margin: 0 0 6px; font-size: 14px; }
   .card .chip { display: inline-block; color: #fff; font-size: 10.5px; font-weight: 700; padding: 2px 8px;
@@ -69,11 +65,6 @@
     <button data-t="labels" class="on">Labels</button><button data-t="hazards" class="on">Hazards</button>
   </div>
 </div>
-<div class="legend" id="legend">
-  <span><i style="background:#D64545"></i>Critical</span><span><i style="background:#E2772E"></i>High</span>
-  <span><i style="background:#E4B23A"></i>Moderate</span><span><i style="background:#2E9E5B"></i>Low</span>
-  <span><i style="background:#E4B23A;border-radius:2px"></i>Appliance</span><span><i style="background:#2563EB;border-radius:2px"></i>Escape route</span>
-</div>
 <div class="card" id="card"><button class="x" id="cardx">×</button><div id="cardbody"></div></div>
 
 <script type="module">
@@ -93,7 +84,7 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 app.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color('#f3f1ec');
+scene.background = new THREE.Color('#121519');
 const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 500);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -101,7 +92,7 @@ controls.maxPolarAngle = Math.PI / 2 - 0.05;
 controls.minDistance = 3;
 controls.maxDistance = 120;
 
-scene.add(new THREE.HemisphereLight('#ffffff', '#c9cdbf', 1.25));
+scene.add(new THREE.HemisphereLight('#ffffff', '#3a4150', 1.15));
 const sun = new THREE.DirectionalLight('#ffffff', 2.1);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
@@ -149,7 +140,7 @@ function finish(name) {
 }
 const mat = (color, roughness = 0.95, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness, ...extra });
 const M = {
-  ground: mat('#8d9f5d', 1), plinth: mat('#2c2f33', 1), floor: mat('#cfccc6', 0.95),
+  ground: mat('#26302a', 1), plinth: mat('#2c2f33', 1), floor: mat('#cfccc6', 0.95),
   wall: mat('#eceae6', 0.95), wallCut: mat('#2b2d33', 1), wallTop: mat('#d9d6cf', 1),
   glass: mat('#9fc3d6', 0.05, { transparent: true, opacity: 0.45, depthWrite: false, metalness: 0.2 }),
   frame: mat('#3b3f45', 0.6), door: mat('#2f3439', 0.6), route: mat('#2563eb', 0.6),
@@ -164,7 +155,28 @@ const MODELS = {
   stove: ['kitchenStove', 'wood'], fridge: 'kitchenFridgeLarge', table: ['table', 'wood'],
   chair: ['chair', 'wood'], toilet: 'toilet', washbasin: 'bathroomSink', bathtub: 'bathtub',
   shower: 'shower', washer: 'washer', desk: ['desk', 'wood'], 'office-chair': 'chairDesk',
+  'wall-tv': 'televisionModern', dryer: 'washer',
 };
+// Simple shapes for the other things the AI recognises: [finish, ...].
+const BOXES = {
+  oven: 'metalDark', microwave: 'metalMedium', 'small-appliance': 'metalLight', cabinet: 'wood',
+  'side-table': 'wood', rug: 'textileBlue', lamp: 'lamp', 'air-conditioner': 'white', heater: 'white',
+  fan: 'metalLight', 'water-heater': 'white', 'power-strip': 'white', bin: 'metalMedium',
+  'cooker-hood': 'metal', other: 'white',
+};
+
+/** [file] repeated along the width in pieces about [unit] wide -- so a
+ *  long worktop or a row of wall cabinets isn't one stretched cabinet. */
+function tiled(file, w, h, d, primary, unit = 0.6) {
+  const g = new THREE.Group();
+  const n = Math.max(1, Math.round(w / unit)), pw = w / n;
+  for (let i = 0; i < n; i++) {
+    const piece = fitted(file, pw, h, d, primary);
+    piece.position.x = -w / 2 + pw * (i + 0.5);
+    g.add(piece);
+  }
+  return g;
+}
 const loader = new GLTFLoader();
 const gltfCache = new Map();
 function modelUrl(file) {
@@ -217,9 +229,17 @@ function box(w, h, d, material, x = 0, y = 0, z = 0) {
 
 function furniture(f) {
   const { type, w, d, h } = f;
+  const elev = f.elev || 0;
   const g = new THREE.Group();
   const spec = MODELS[type];
-  if (type === 'dining-4') {
+  if ((type === 'stove' || type === 'kitchen-sink') && elev > 0.5) {
+    // A hob or sink set into a worktop: just its top surface.
+    g.add(box(w, Math.min(h, 0.04), d, finish(type === 'stove' ? 'metalDark' : 'metal')));
+  } else if (type === 'kitchen-base' && w > 0.9) {
+    g.add(tiled('kitchenCabinet', w, h, d, 'wood'));
+  } else if (type === 'kitchen-upper') {
+    g.add(tiled('kitchenCabinetUpper', w, h, d, 'wood'));
+  } else if (type === 'dining-4') {
     const reach = 0.52 - 0.12, td = Math.max(0.6, d - 2 * reach);
     g.add(fitted('table', w, h, td, 'wood'));
     const yTop = -td / 2 - reach + 0.26;
@@ -249,10 +269,17 @@ function furniture(f) {
     g.add(box(w, h - 0.04, d, finish('white')));
     g.add(box(w, 0.04, d, finish('metalDark'), 0, h - 0.04));
     g.add(box(w * 0.9, 0.05, 0.02, finish('metal'), 0, h - 0.2, d / 2));
+  } else if (type === 'rug') {
+    g.add(box(w, Math.min(h, 0.015), d, finish('textileBlue')));
+  } else if (type === 'lamp' || type === 'fan' || type === 'bin' || type === 'water-heater') {
+    const r = Math.min(w, d) / 2;
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 24), finish(BOXES[type]));
+    m.position.y = h / 2; m.castShadow = true; m.receiveShadow = true;
+    g.add(m);
   } else {
-    g.add(box(w, h, d, finish('white')));
+    g.add(box(w, h, d, finish(BOXES[type] ?? 'white')));
   }
-  g.position.set(f.x, 0, f.z);
+  g.position.set(f.x, elev, f.z);
   g.rotation.y = -f.rot * Math.PI / 180;
   return g;
 }
@@ -322,6 +349,8 @@ function buildWalls(walls) {
         piece(o.s, o.e, 2.1, H);
         const hD = Math.min(2.08, H);
         const leafW = o.e - o.s;
+        // A neighbouring wall's extra cut for the same door: gap only.
+        if (o.leaf === false) { s = Math.max(s, o.e); continue; }
         if (o.ext) {
           // Closed front door.
           const leaf = vertical ? box(0.05, hD, leafW, M.door) : box(leafW, hD, 0.05, M.door);

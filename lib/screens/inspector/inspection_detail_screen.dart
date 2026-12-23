@@ -1,6 +1,7 @@
 // View Safety Score & Hazard List (Use Case 4.3.3).
 
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -8,8 +9,10 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../../providers/app_state.dart';
+import '../../services/ai_vision_service.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common_widgets.dart';
+import '../../widgets/safety_score_gauge.dart';
 import '../../widgets/hazard_photo_view.dart';
 
 class InspectionDetailScreen extends StatefulWidget {
@@ -25,26 +28,32 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
   bool _marking = false;
   bool _reanalysing = false;
 
-  Future<void> _reanalyse(AppState appState) async {
+  Future<void> _reanalyse(AppState appState, {bool mainModelOnly = false}) async {
     setState(() => _reanalysing = true);
     try {
-      await appState.reanalyseInspection(inspectionId);
+      await appState.reanalyseInspection(inspectionId, mainModelOnly: mainModelOnly);
       if (!mounted) return;
       setState(() {
         _selectedHazardId = null;
         _marking = false;
       });
+      final i = appState.inspections
+          .where((x) => x.inspectionId == inspectionId)
+          .firstOrNull;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('Re-analysed with ${appState.liveAiProviderName}.')));
+          content: Text('Re-analysed by ${aiModelName(i?.analysedBy, i?.analysedModel)}.')));
     } catch (e) {
       if (!mounted) return;
       showDialog(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('The photo was not analysed'),
-          content: Text('$e\n\nNothing was changed. Check the API key in '
-              'Settings and your internet connection, or wait a minute if '
-              'the free tier is busy.'),
+          title: Text(mainModelOnly
+              ? 'The main model is still busy'
+              : 'The photo was not analysed'),
+          content: Text(mainModelOnly
+              ? 'Nothing was changed. Please try again in a few minutes.\n\n$e'
+              : '$e\n\nNothing was changed. Check your internet connection, '
+                  'or wait a minute if the AI service is busy.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK')),
           ],
@@ -78,17 +87,15 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // (Back navigation is provided by the app shell.)
           Row(
             children: [
-              IconButton(
-                onPressed: () => context.go('/inspector/history'),
-                icon: const Icon(Icons.arrow_back_rounded),
-              ),
               Expanded(
                 child: Text('${inspection.roomLabel} Inspection',
                     style:
-                        const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                        const TextStyle(fontFamily: AppFonts.display, fontSize: 21, fontWeight: FontWeight.w600)),
               ),
+              if (appState.canEditHousehold)
               IconButton(
                 icon: const Icon(Icons.delete_outline_rounded,
                     color: AppColors.critical),
@@ -111,8 +118,8 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
                   if (photoBytes == null)
                     Container(
                       height: 260,
-                      color: AppColors.offWhite,
-                      child: const Icon(Icons.photo_rounded, size: 40),
+                      color: AppColors.inset,
+                      child: const Icon(Icons.photo_rounded, size: 40, color: AppColors.muted2),
                     )
                   else
                     HazardPhotoView(
@@ -124,7 +131,7 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
                           ? (id, box) => appState.updateHazardImageBox(id, box)
                           : null,
                     ),
-                  if (photoBytes != null) ...[
+                  if (photoBytes != null && appState.canEditHousehold) ...[
                     const SizedBox(height: 8),
                     Wrap(
                       alignment: WrapAlignment.end,
@@ -168,8 +175,16 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
                   ],
                   HazardSourceNote(
                     analysedBy: inspection.analysedBy,
+                    model: inspection.analysedModel,
                     anyUnlocated: hazards.any((h) => h.imageBox == null),
                     editable: _marking,
+                    backup: appState.isBackupAnalysis(inspection),
+                    mainModelName:
+                        aiModelName(appState.liveAiProvider, appState.mainAiModel),
+                    reanalysing: _reanalysing,
+                    onReanalyse: appState.canEditHousehold
+                        ? () => _reanalyse(appState, mainModelOnly: true)
+                        : null,
                   ),
                 ],
               ),
@@ -183,37 +198,31 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
                   if (score != null)
                     Row(
                       children: [
-                        Text('${score.score}',
-                            style: TextStyle(
-                                fontSize: 36,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.forRiskLevel(score.riskLevel))),
-                        const SizedBox(width: 12),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            RiskPill(riskLevel: score.riskLevel),
-                            const SizedBox(height: 4),
-                            Text(
-                              DateFormat('EEEE, d MMM yyyy · HH:mm')
-                                  .format(inspection.date),
-                              style: const TextStyle(
-                                  fontSize: 11.5, color: AppColors.textMuted),
-                            ),
-                          ],
+                        SafetyScoreGauge(score: score.score, size: 96),
+                        const SizedBox(width: 14),
+                        // Flexible so the date wraps on narrow screens
+                        // instead of overflowing.
+                        Flexible(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              RiskPill(riskLevel: score.riskLevel),
+                              const SizedBox(height: 4),
+                              Text(
+                                DateFormat('EEEE, d MMM yyyy · HH:mm')
+                                    .format(inspection.date),
+                                style: const TextStyle(
+                                    fontSize: 11.5, color: AppColors.textMuted),
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                     ),
                   const Divider(height: 24),
-                  const Text('Score breakdown',
-                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                  const SizedBox(height: 6),
-                  ...(score?.breakdown ?? []).map((b) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 2),
-                        child: Text('• $b',
-                            style: const TextStyle(
-                                fontSize: 12.5, color: AppColors.textMuted)),
-                      )),
+                  Text('SCORE BREAKDOWN · FROM 100', style: AppFonts.label()),
+                  const SizedBox(height: 10),
+                  _ScoreWaterfall(breakdown: score?.breakdown ?? const [], finalScore: score?.score),
                 ],
               ),
             );
@@ -238,7 +247,8 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
           }),
           const SizedBox(height: 16),
           SectionCard(
-            title: 'Detected Hazards (${hazards.length})',
+            title: 'Detected Hazards (${hazards.length})'
+                '${hazards.any((h) => h.isFixed) ? ' · ${hazards.where((h) => h.isFixed).length} fixed' : ''}',
             child: hazards.isEmpty
                 ? const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
@@ -256,6 +266,9 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
                               _selectedHazardId == hazards[i].hazardId && !_marking
                                   ? null
                                   : hazards[i].hazardId),
+                          onSetFixed: appState.canEditHousehold
+                              ? (f) => appState.setHazardFixed(hazards[i].hazardId, f)
+                              : null,
                         ),
                     ],
                   ),
@@ -296,4 +309,99 @@ class _InspectionDetailScreenState extends State<InspectionDetailScreen> {
 
 extension _FirstOrNull<T> on Iterable<T> {
   T? get firstOrNull => isEmpty ? null : first;
+}
+
+/// The score as a waterfall: 100 at the top, one bar per deduction showing
+/// where it took the score, ending at the final Safety Score.
+class _ScoreWaterfall extends StatelessWidget {
+  final List<String> breakdown;
+  final int? finalScore;
+  const _ScoreWaterfall({required this.breakdown, required this.finalScore});
+
+  static final _re = RegExp(r'^-(\d+) pts\s*[—-]\s*(.*?)(?:\s*\((\w+) severity\))?$');
+
+  @override
+  Widget build(BuildContext context) {
+    final steps = <({int pts, String label, String? sev, String raw})>[];
+    for (final b in breakdown) {
+      final m = _re.firstMatch(b.trim());
+      steps.add(m == null
+          ? (pts: 0, label: b, sev: null, raw: b)
+          : (pts: int.parse(m.group(1)!), label: m.group(2)!, sev: m.group(3), raw: b));
+    }
+    var running = 100;
+    Widget row(String label, int from, int to, Color color, String value, {bool total = false}) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(children: [
+          Expanded(
+            flex: 5,
+            child: Text(label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 12.5,
+                    color: total ? AppColors.ink : AppColors.ink2,
+                    fontWeight: total ? FontWeight.w700 : FontWeight.w500)),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            flex: 4,
+            child: LayoutBuilder(builder: (context, c) {
+              final lo = to.clamp(0, 100), hi = from.clamp(0, 100);
+              return Container(
+                height: 12,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(3),
+                ),
+                child: Stack(children: [
+                  Positioned(
+                    left: c.maxWidth * lo / 100,
+                    width: math.max(2.0, c.maxWidth * (hi - lo) / 100),
+                    top: 0,
+                    bottom: 0,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: color.withValues(alpha: total ? 0.9 : 0.75),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                  ),
+                ]),
+              );
+            }),
+          ),
+          SizedBox(
+            width: 46,
+            child: Text(value,
+                textAlign: TextAlign.right,
+                style: AppFonts.label(size: 11, color: total ? AppColors.ink : color)),
+          ),
+        ]),
+      );
+    }
+
+    final rows = <Widget>[row('Starting score', 100, 0, AppColors.textMuted, '100', total: true)];
+    for (final st in steps) {
+      final from = running;
+      running = math.max(0, running - st.pts);
+      rows.add(Tooltip(
+        message: st.raw,
+        child: row(st.label, from, running,
+            st.sev == null ? AppColors.textMuted : AppColors.forSeverityLabel(st.sev!), '−${st.pts}'),
+      ));
+    }
+    final end = finalScore ?? running;
+    rows.add(const Divider(height: 14));
+    rows.add(row('Safety Score', end, 0, AppColors.forScore(end), '$end', total: true));
+    if (steps.isEmpty) {
+      rows.insert(1, const Padding(
+        padding: EdgeInsets.symmetric(vertical: 4),
+        child: Text('No deductions — no hazards were found.',
+            style: TextStyle(fontSize: 12.5, color: AppColors.textMuted)),
+      ));
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: rows);
+  }
 }

@@ -20,6 +20,10 @@ class SafetyScoringEngine {
     var score = _startingScore;
     final breakdown = <String>[];
     for (final h in hazards) {
+      if (h.isFixed) {
+        breakdown.add('0 pts — ${h.type} (marked as fixed)');
+        continue;
+      }
       final deduction = h.severity.scoreDeduction;
       score -= deduction;
       breakdown.add(

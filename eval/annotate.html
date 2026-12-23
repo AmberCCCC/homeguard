@@ -1,0 +1,247 @@
+<!doctype html>
+<!--
+  Hazard labelling tool for evaluating the AI Safety Inspector.
+  Open this file in Chrome (double-click). Nothing is uploaded: photos are
+  read locally and your labels are kept in this browser until you export
+  them as labels.json (save it next to this file, in homeguard_ai/eval/).
+  The category ids must match lib/services/hazard_categories.dart.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hazard Labelling</title>
+<style>
+  :root { --ink:#1f2328; --muted:#6b7280; --bg:#f6f5f1; --card:#fff; --line:#e3e1db;
+          --accent:#2563eb; --label:#16a34a; --sel:#f26b1d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 16px; background:var(--card); border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  button, label.btn, select, input[type=text] { font:inherit; }
+  button, label.btn { border:1px solid var(--line); background:#fff; border-radius:8px; padding:6px 10px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.danger { color:#dc2626; }
+  main { display:grid; grid-template-columns: 220px 1fr 360px; gap:12px; padding:12px 16px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px; }
+  #files { list-style:none; margin:0; padding:0; max-height:75vh; overflow:auto; }
+  #files li { padding:6px 8px; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; gap:6px; }
+  #files li.on { background:#eef2ff; }
+  #files li .n { color:var(--muted); font-size:12px; }
+  #stage { position:relative; user-select:none; touch-action:none; }
+  #stage img { display:block; max-width:100%; max-height:78vh; margin:0 auto; border-radius:8px; }
+  #overlay { position:absolute; inset:0; cursor:crosshair; }
+  .box { position:absolute; border:2px dashed var(--label); background:rgba(22,163,74,.08); }
+  .box.sel { border-color:var(--sel); border-style:solid; background:rgba(242,107,29,.12); }
+  .box span { position:absolute; top:-1px; left:-1px; background:var(--label); color:#fff; font-size:11px; padding:0 4px; }
+  .box.sel span { background:var(--sel); }
+  .hz { border:1px solid var(--line); border-radius:8px; padding:8px; margin-bottom:8px; }
+  .hz.sel { border-color:var(--sel); }
+  .hz select, .hz input { width:100%; margin-top:4px; padding:5px; border:1px solid var(--line); border-radius:6px; }
+  .hz .row { display:flex; gap:6px; align-items:center; justify-content:space-between; }
+  .muted { color:var(--muted); font-size:12px; }
+  .empty { color:var(--muted); text-align:center; padding:40px 10px; }
+  #help { font-size:12px; color:var(--muted); margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hazard Labelling</h1>
+  <label class="btn">Add photos… <input id="pick" type="file" accept="image/*" multiple hidden></label>
+  <label class="btn">Open labels.json… <input id="open" type="file" accept=".json,application/json" hidden></label>
+  <button class="primary" id="export">Export labels.json</button>
+  <span class="muted" id="status"></span>
+</header>
+<main>
+  <section class="panel">
+    <strong>Photos</strong>
+    <ul id="files"></ul>
+    <p class="muted">Put the same photos in <code>homeguard_ai/eval/images/</code>.</p>
+  </section>
+  <section class="panel">
+    <div id="stage"><div class="empty">Add photos to start. Drag on a photo to draw a box around a hazard.</div></div>
+  </section>
+  <section class="panel">
+    <div id="side" class="muted">No photo selected.</div>
+  </section>
+</main>
+<script>
+const CATEGORIES = {
+  fire_heat_source: 'Flammables near a flame or heat source; candles; heaters near fabric',
+  gas: 'Gas cylinder, hose or connection problems',
+  appliance_heat: 'Heat build-up between appliances (side by side, stacked, boxed in)',
+  electrical_water: 'Appliance, socket or cable within ~60 cm of water',
+  electrical_overload: 'Several appliances on one socket / adaptor / extension',
+  damaged_wiring: 'Exposed, damaged or frayed wiring, cables or plugs',
+  cable_hazard: 'Cables over heat, pinched, under rugs or trailing across a walkway',
+  sharp_objects: 'Knives, blades or sharp tools within reach',
+  burn_scald: 'Hot surfaces, kettles, pan handles, hot water',
+  slip_trip: 'Wet / slippery floor, loose rugs, clutter, no anti-slip mat',
+  tip_over: 'Unanchored tall furniture or TV, heavy items stored high',
+  chemicals: 'Cleaning products, medicines or chemicals within reach',
+  blocked_exit: 'Furniture or clutter blocking a door, window or escape path',
+  ventilation_mould: 'Poor ventilation, damp or mould',
+  missing_smoke_alarm: 'No smoke or heat alarm visible (no box)',
+  missing_fire_extinguisher: 'No fire extinguisher or fire blanket visible (no box)',
+  other: 'Anything else',
+};
+const MISSING = new Set(['missing_smoke_alarm', 'missing_fire_extinguisher']);
+const ROOMS = ['Kitchen', 'Bedroom', 'Living Room', 'Bathroom', 'Other'];
+const SEVERITIES = ['low', 'moderate', 'high', 'critical'];
+const STORE = 'hg-hazard-labels';
+
+let labels = {};      // file -> {roomType, hazards:[{category,severity,box,name}]}
+const urls = {};      // file -> object URL
+let current = null, selected = -1;
+
+try { labels = JSON.parse(localStorage.getItem(STORE) || '{}'); } catch (_) {}
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(labels)); } catch (_) {} };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const status = (t) => { $('status').textContent = t; };
+
+function guessRoom(name) {
+  const n = name.toLowerCase();
+  if (n.includes('kitchen')) return 'Kitchen';
+  if (n.includes('bed')) return 'Bedroom';
+  if (n.includes('living') || n.includes('lounge')) return 'Living Room';
+  if (n.includes('bath') || n.includes('toilet')) return 'Bathroom';
+  return 'Kitchen';
+}
+
+$('pick').onchange = (e) => {
+  for (const f of e.target.files) {
+    urls[f.name] = URL.createObjectURL(f);
+    labels[f.name] ??= { roomType: guessRoom(f.name), hazards: [] };
+  }
+  save(); renderFiles();
+  if (!current && e.target.files.length) select(e.target.files[0].name);
+};
+
+$('open').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const j = JSON.parse(await f.text());
+    for (const it of j.images || []) labels[it.file] = { roomType: it.roomType || 'Other', hazards: it.hazards || [] };
+    save(); renderFiles(); status(`Loaded ${(j.images || []).length} photo label(s). Add the photos to see them.`);
+  } catch (err) { status('Could not read that file: ' + err); }
+};
+
+$('export').onclick = () => {
+  const images = Object.entries(labels).map(([file, v]) => ({ file, roomType: v.roomType, hazards: v.hazards }));
+  const blob = new Blob([JSON.stringify({ images }, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'labels.json'; a.click();
+  status(`Exported ${images.length} photo(s). Save it as homeguard_ai/eval/labels.json.`);
+};
+
+function renderFiles() {
+  $('files').innerHTML = Object.keys(labels).sort().map((f) =>
+    `<li class="${f === current ? 'on' : ''}" data-f="${esc(f)}"><span>${esc(f)}${urls[f] ? '' : ' <span class="n">(photo not added)</span>'}</span>` +
+    `<span class="n">${labels[f].hazards.length}</span></li>`).join('');
+  for (const li of $('files').children) li.onclick = () => select(li.dataset.f);
+}
+
+function select(file) { current = file; selected = -1; renderFiles(); renderStage(); renderSide(); }
+
+function renderStage() {
+  const stage = $('stage');
+  if (!current) return;
+  if (!urls[current]) { stage.innerHTML = `<div class="empty">Add the photo "${esc(current)}" with "Add photos…" to label it.</div>`; return; }
+  stage.innerHTML = `<div style="position:relative;display:inline-block;width:100%"><img id="img" src="${urls[current]}" alt=""><div id="overlay"></div></div>`;
+  const img = $('img');
+  img.onload = () => { const ov = $('overlay'); ov.style.width = img.clientWidth + 'px'; ov.style.left = img.offsetLeft + 'px'; drawBoxes(); };
+  wireDrawing();
+}
+
+function drawBoxes() {
+  const ov = $('overlay'); if (!ov) return;
+  ov.querySelectorAll('.box').forEach((b) => b.remove());
+  labels[current].hazards.forEach((h, i) => {
+    if (!h.box) return;
+    const d = document.createElement('div');
+    d.className = 'box' + (i === selected ? ' sel' : '');
+    const [x0, y0, x1, y1] = h.box;
+    Object.assign(d.style, { left: x0 * 100 + '%', top: y0 * 100 + '%', width: (x1 - x0) * 100 + '%', height: (y1 - y0) * 100 + '%' });
+    d.innerHTML = `<span>${i + 1}</span>`;
+    ov.appendChild(d);
+  });
+}
+
+function wireDrawing() {
+  const ov = $('overlay');
+  let start = null, ghost = null;
+  const rel = (e) => { const r = ov.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))]; };
+  ov.onpointerdown = (e) => {
+    start = rel(e); ov.setPointerCapture(e.pointerId);
+    ghost = document.createElement('div'); ghost.className = 'box sel'; ov.appendChild(ghost);
+  };
+  ov.onpointermove = (e) => {
+    if (!start) return;
+    const p = rel(e);
+    Object.assign(ghost.style, { left: Math.min(start[0], p[0]) * 100 + '%', top: Math.min(start[1], p[1]) * 100 + '%',
+      width: Math.abs(p[0] - start[0]) * 100 + '%', height: Math.abs(p[1] - start[1]) * 100 + '%' });
+  };
+  ov.onpointerup = (e) => {
+    if (!start) return;
+    const p = rel(e);
+    const box = [Math.min(start[0], p[0]), Math.min(start[1], p[1]), Math.max(start[0], p[0]), Math.max(start[1], p[1])].map((v) => +v.toFixed(4));
+    start = null; ghost.remove();
+    if (box[2] - box[0] < 0.01 || box[3] - box[1] < 0.01) {
+      // A click: select the smallest box under the pointer.
+      const hit = labels[current].hazards.map((h, i) => [h, i]).filter(([h]) => h.box && p[0] >= h.box[0] && p[0] <= h.box[2] && p[1] >= h.box[1] && p[1] <= h.box[3])
+        .sort((a, b) => (a[0].box[2] - a[0].box[0]) * (a[0].box[3] - a[0].box[1]) - (b[0].box[2] - b[0].box[0]) * (b[0].box[3] - b[0].box[1]))[0];
+      selected = hit ? hit[1] : -1; drawBoxes(); renderSide(); return;
+    }
+    if (selected >= 0 && labels[current].hazards[selected] && !labels[current].hazards[selected].box && !MISSING.has(labels[current].hazards[selected].category)) {
+      labels[current].hazards[selected].box = box;
+    } else {
+      labels[current].hazards.push({ category: 'other', severity: 'moderate', box, name: '' });
+      selected = labels[current].hazards.length - 1;
+    }
+    save(); drawBoxes(); renderSide(); renderFiles();
+  };
+}
+
+function renderSide() {
+  const side = $('side');
+  if (!current) { side.innerHTML = 'No photo selected.'; return; }
+  const L = labels[current];
+  side.className = '';
+  side.innerHTML =
+    `<label>Room type<select id="room" style="width:100%;margin:4px 0 10px;padding:5px">${ROOMS.map((r) => `<option ${r === L.roomType ? 'selected' : ''}>${r}</option>`).join('')}</select></label>` +
+    `<div class="row" style="display:flex;justify-content:space-between;align-items:center"><strong>Hazards (${L.hazards.length})</strong>` +
+    `<button id="addmissing" title="For things that should be there but are not visible (no box)">+ Missing equipment</button></div>` +
+    `<div style="margin-top:8px">${L.hazards.map((h, i) =>
+      `<div class="hz ${i === selected ? 'sel' : ''}" data-i="${i}">` +
+      `<div class="row"><strong>${i + 1}.</strong> <span class="muted">${h.box ? 'boxed' : 'no box'}</span>` +
+      `<button class="danger" data-del="${i}">Delete</button></div>` +
+      `<select data-k="category" data-i="${i}">${Object.entries(CATEGORIES).map(([k, d]) => `<option value="${k}" title="${esc(d)}" ${k === h.category ? 'selected' : ''}>${k}</option>`).join('')}</select>` +
+      `<div class="muted">${esc(CATEGORIES[h.category] || '')}</div>` +
+      `<select data-k="severity" data-i="${i}">${SEVERITIES.map((s) => `<option ${s === h.severity ? 'selected' : ''}>${s}</option>`).join('')}</select>` +
+      `<input type="text" data-k="name" data-i="${i}" placeholder="Short note (optional)" value="${esc(h.name)}">` +
+      `</div>`).join('') || '<p class="muted">Drag on the photo to box a hazard.</p>'}</div>` +
+    `<p id="help">Drag on the photo to add a boxed hazard, then pick its category and severity. Click a box to select it. ` +
+    `Label every hazard a careful inspector would report in this photo, including minor (low) ones.</p>`;
+  $('room').onchange = (e) => { L.roomType = e.target.value; save(); };
+  $('addmissing').onclick = () => { L.hazards.push({ category: 'missing_smoke_alarm', severity: 'low', box: null, name: '' }); selected = L.hazards.length - 1; save(); renderSide(); renderFiles(); };
+  side.querySelectorAll('[data-del]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); L.hazards.splice(+b.dataset.del, 1); selected = -1; save(); drawBoxes(); renderSide(); renderFiles(); });
+  side.querySelectorAll('[data-k]').forEach((el) => {
+    el.onchange = el.oninput = () => {
+      const h = L.hazards[+el.dataset.i]; h[el.dataset.k] = el.value;
+      if (el.dataset.k === 'category' && MISSING.has(el.value)) h.box = null;
+      save(); if (el.dataset.k !== 'name') { drawBoxes(); renderSide(); }
+    };
+  });
+  side.querySelectorAll('.hz').forEach((d) => d.onclick = (e) => {
+    if (e.target.closest('select,input,button')) return;
+    selected = +d.dataset.i; drawBoxes(); renderSide();
+  });
+}
+
+renderFiles();
+if (Object.keys(labels).length) status(`${Object.keys(labels).length} photo label(s) restored. Add the photos to see them.`);
+</script>
+</body>
+</html>

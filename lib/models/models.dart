@@ -1,4 +1,4 @@
-// Data models for HomeGuard AI.
+// Data models for Home Safety Inspection System.
 //
 // These mirror the Entity Relationship Diagram (Section 4.5 of the FYP1
 // report): User, FamilyGroup, FamilyGroupMember, FloorPlan, Room,
@@ -133,6 +133,16 @@ class FamilyGroupMember {
   final DateTime joinedAt;
   bool isPending;
 
+  /// Who sent the invitation, stored on it so the invited person can see
+  /// it without reading the owner's private profile.
+  final String? invitedByName;
+  final String? invitedByEmail;
+
+  /// Set by the owner: false = can view only, true = can also edit the
+  /// household (inspections, appliances, floor plan). Only the owner ever
+  /// manages the Family Group itself.
+  bool canEdit;
+
   FamilyGroupMember({
     required this.memberId,
     required this.groupId,
@@ -141,6 +151,9 @@ class FamilyGroupMember {
     required this.invitedEmail,
     DateTime? joinedAt,
     this.isPending = false,
+    this.invitedByName,
+    this.invitedByEmail,
+    this.canEdit = false,
   }) : joinedAt = joinedAt ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
@@ -151,6 +164,9 @@ class FamilyGroupMember {
         'invitedEmail': invitedEmail,
         'joinedAt': joinedAt.toIso8601String(),
         'isPending': isPending,
+        'invitedByName': ?invitedByName,
+        'invitedByEmail': ?invitedByEmail,
+        'canEdit': canEdit,
       };
 
   factory FamilyGroupMember.fromJson(Map<String, dynamic> j) =>
@@ -163,6 +179,9 @@ class FamilyGroupMember {
         joinedAt: DateTime.tryParse(j['joinedAt'] as String? ?? '') ??
             DateTime.now(),
         isPending: j['isPending'] as bool? ?? false,
+        invitedByName: j['invitedByName'] as String?,
+        invitedByEmail: j['invitedByEmail'] as String?,
+        canEdit: j['canEdit'] as bool? ?? false,
       );
 }
 
@@ -286,6 +305,20 @@ class FurniturePlacement {
   double? depthM;
   int rotation;
 
+  /// Height (metres) and height of its underside above the floor, when
+  /// known -- e.g. from the AI's reading of the photo. Null = catalog
+  /// default; elevation > 0 for wall cabinets, cooker hoods, wall TVs.
+  double? heightM;
+  double? elevationM;
+
+  /// What the AI called it ("Washing machine", "Rice cooker"), shown for
+  /// items without a catalog symbol of their own.
+  String? label;
+
+  /// Where the AI saw it in the room photo: [x0, y0, x1, y1] as fractions
+  /// of the photo. Null for items not detected from the photo.
+  List<double>? imageBox;
+
   FurniturePlacement({
     required this.furnitureId,
     required this.icon,
@@ -295,7 +328,14 @@ class FurniturePlacement {
     this.widthM,
     this.depthM,
     this.rotation = 0,
+    this.heightM,
+    this.elevationM,
+    this.label,
+    this.imageBox,
   });
+
+  /// True when this item came from AI detection on the room photo.
+  bool get detected => imageBox != null;
 
   Map<String, dynamic> toJson() => {
         'furnitureId': furnitureId,
@@ -306,6 +346,10 @@ class FurniturePlacement {
         'widthM': widthM,
         'depthM': depthM,
         'rotation': rotation,
+        'heightM': heightM,
+        'elevationM': elevationM,
+        'label': label,
+        'imageBox': imageBox,
       };
 
   factory FurniturePlacement.fromJson(Map<String, dynamic> j) =>
@@ -318,6 +362,12 @@ class FurniturePlacement {
         widthM: (j['widthM'] as num?)?.toDouble(),
         depthM: (j['depthM'] as num?)?.toDouble(),
         rotation: ((j['rotation'] as num?)?.toInt() ?? 0) % 360,
+        heightM: (j['heightM'] as num?)?.toDouble(),
+        elevationM: (j['elevationM'] as num?)?.toDouble(),
+        label: j['label'] as String?,
+        imageBox: (j['imageBox'] as List?)?.length == 4
+            ? (j['imageBox'] as List).map((v) => (v as num).toDouble()).toList()
+            : null,
       );
 }
 
@@ -342,6 +392,15 @@ class Room {
   /// the room is generated, then freely added/moved/removed.
   List<FurniturePlacement> furniture;
 
+  /// How this room's furniture was produced: 'ai' (detected in the room
+  /// photo), 'template' (standard layout for the room type), or null for
+  /// rooms added by hand / saved by earlier versions.
+  String? furnitureSource;
+
+  /// Why the AI couldn't analyse the photo, when furnitureSource is
+  /// 'template' because of a failure.
+  String? layoutFailure;
+
   Room({
     required this.roomId,
     required this.planId,
@@ -353,6 +412,8 @@ class Room {
     required this.y,
     this.photoBase64,
     List<FurniturePlacement>? furniture,
+    this.furnitureSource,
+    this.layoutFailure,
   }) : furniture = furniture ?? [];
 
   double get centerX => x + width / 2;
@@ -369,6 +430,8 @@ class Room {
         'y': y,
         'photoBase64': photoBase64,
         'furniture': furniture.map((f) => f.toJson()).toList(),
+        'furnitureSource': furnitureSource,
+        'layoutFailure': layoutFailure,
       };
 
   factory Room.fromJson(Map<String, dynamic> j) => Room(
@@ -385,6 +448,8 @@ class Room {
             .map((f) =>
                 FurniturePlacement.fromJson(Map<String, dynamic>.from(f as Map)))
             .toList(),
+        furnitureSource: j['furnitureSource'] as String?,
+        layoutFailure: j['layoutFailure'] as String?,
       );
 }
 
@@ -447,6 +512,11 @@ class Inspection {
   /// Null for inspections saved before this was recorded.
   String? analysedBy;
 
+  /// The exact AI model that answered (e.g. 'gemini-3.5-flash-lite'), so
+  /// a result from a smaller backup model can be told apart and
+  /// re-analysed later. Null for the offline engine and older inspections.
+  String? analysedModel;
+
   Inspection({
     required this.inspectionId,
     required this.householdId,
@@ -456,6 +526,7 @@ class Inspection {
     required this.imageBase64,
     DateTime? date,
     this.analysedBy,
+    this.analysedModel,
   }) : date = date ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
@@ -467,6 +538,7 @@ class Inspection {
         'imageBase64': imageBase64,
         'date': date.toIso8601String(),
         'analysedBy': analysedBy,
+        'analysedModel': analysedModel,
       };
 
   factory Inspection.fromJson(Map<String, dynamic> j) => Inspection(
@@ -478,6 +550,7 @@ class Inspection {
         imageBase64: j['imageBase64'] as String? ?? '',
         date: DateTime.tryParse(j['date'] as String? ?? '') ?? DateTime.now(),
         analysedBy: j['analysedBy'] as String?,
+        analysedModel: j['analysedModel'] as String?,
       );
 }
 
@@ -514,6 +587,11 @@ class Hazard {
   /// or by the homeowner marking it on the photo. Null = not located.
   List<double>? imageBox;
 
+  /// When the homeowner marked this hazard as dealt with. A fixed hazard
+  /// stays on record but no longer costs points or shows on the plan.
+  DateTime? fixedAt;
+  bool get isFixed => fixedAt != null;
+
   Hazard({
     required this.hazardId,
     required this.inspectionId,
@@ -528,6 +606,7 @@ class Hazard {
     this.anchor,
     this.manuallyPlaced = false,
     this.imageBox,
+    this.fixedAt,
   });
 
   Map<String, dynamic> toJson() => {
@@ -544,6 +623,7 @@ class Hazard {
         'anchor': anchor,
         'manuallyPlaced': manuallyPlaced,
         'imageBox': imageBox,
+        'fixedAt': fixedAt?.toIso8601String(),
       };
 
   factory Hazard.fromJson(Map<String, dynamic> j) => Hazard(
@@ -562,6 +642,7 @@ class Hazard {
         imageBox: (j['imageBox'] as List?)?.length == 4
             ? (j['imageBox'] as List).map((v) => (v as num).toDouble()).toList()
             : null,
+        fixedAt: DateTime.tryParse(j['fixedAt'] as String? ?? ''),
       );
 }
 
@@ -765,10 +846,14 @@ class HgAlert {
         alertId: j['alertId'] as String,
         householdId: j['householdId'] as String,
         source: j['source'] as String,
-        message: j['message'] as String,
+        message: tidyAlertMessage(j['message'] as String),
         severity: hazardSeverityFromString(j['severity'] as String? ?? ''),
         timestamp: DateTime.tryParse(j['timestamp'] as String? ?? '') ??
             DateTime.now(),
         read: j['read'] as bool? ?? false,
       );
+
+  /// Older Sound Guardian alerts were saved as "Baby crying detected (80%
+  /// confidence, YAMNet)."; the recogniser's name is dropped when shown.
+  static String tidyAlertMessage(String m) => m.replaceAll(', YAMNet)', ')');
 }

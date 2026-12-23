@@ -15,7 +15,12 @@ class FurnitureDef {
   final double d; // depth, back to front, metres
   final double h; // height, metres
 
-  const FurnitureDef(this.type, this.name, this.category, this.w, this.d, this.h);
+  /// Height of its underside above the floor (wall cabinets, cooker hood,
+  /// wall TV, air conditioner); 0 for things standing on the floor.
+  final double elevation;
+
+  const FurnitureDef(this.type, this.name, this.category, this.w, this.d, this.h,
+      {this.elevation = 0});
 }
 
 const List<FurnitureDef> kFurnitureCatalog = [
@@ -44,6 +49,25 @@ const List<FurnitureDef> kFurnitureCatalog = [
   FurnitureDef('washer', 'Washing machine', 'bathroom', 0.6, 0.6, 0.85),
   FurnitureDef('desk', 'Desk', 'other', 1.2, 0.6, 0.75),
   FurnitureDef('office-chair', 'Office chair', 'other', 0.65, 0.65, 1.05),
+  // Common household objects the AI recognises in room photos.
+  FurnitureDef('kitchen-upper', 'Wall cabinet', 'kitchen', 0.6, 0.33, 0.72, elevation: 1.45),
+  FurnitureDef('cooker-hood', 'Cooker hood', 'kitchen', 0.6, 0.5, 0.4, elevation: 1.6),
+  FurnitureDef('oven', 'Oven', 'kitchen', 0.6, 0.6, 0.6, elevation: 0.85),
+  FurnitureDef('microwave', 'Microwave', 'kitchen', 0.5, 0.4, 0.3, elevation: 0.9),
+  FurnitureDef('small-appliance', 'Small appliance', 'kitchen', 0.3, 0.25, 0.3, elevation: 0.9),
+  FurnitureDef('wall-tv', 'Wall-mounted TV', 'living', 1.2, 0.1, 0.7, elevation: 1.0),
+  FurnitureDef('cabinet', 'Cabinet', 'other', 0.8, 0.4, 0.9),
+  FurnitureDef('side-table', 'Side table', 'living', 0.5, 0.5, 0.5),
+  FurnitureDef('rug', 'Rug', 'living', 2.0, 1.4, 0.01),
+  FurnitureDef('lamp', 'Floor lamp', 'living', 0.4, 0.4, 1.5),
+  FurnitureDef('air-conditioner', 'Air conditioner', 'other', 0.9, 0.25, 0.3, elevation: 2.0),
+  FurnitureDef('heater', 'Heater', 'other', 0.6, 0.25, 0.6),
+  FurnitureDef('fan', 'Fan', 'other', 0.4, 0.4, 1.2),
+  FurnitureDef('water-heater', 'Water heater', 'bathroom', 0.45, 0.45, 0.8, elevation: 1.4),
+  FurnitureDef('dryer', 'Dryer', 'bathroom', 0.6, 0.6, 0.85),
+  FurnitureDef('power-strip', 'Power strip', 'other', 0.3, 0.06, 0.04),
+  FurnitureDef('bin', 'Bin', 'other', 0.3, 0.3, 0.5),
+  FurnitureDef('other', 'Item', 'other', 0.5, 0.5, 0.8),
 ];
 
 final Map<String, FurnitureDef> _byType = {
@@ -67,6 +91,45 @@ String canonicalFurnitureType(String type) => _legacyAliases[type] ?? type;
 FurnitureDef furnitureDef(String type) =>
     _byType[canonicalFurnitureType(type)] ?? _generic;
 
+/// The name to show for a placed item: what the AI called it, or the
+/// catalog name.
+String furnitureName(FurniturePlacement f) =>
+    (f.label?.trim().isNotEmpty ?? false) ? f.label!.trim() : furnitureDef(f.icon).name;
+
+/// Height of the item's underside above the floor, in metres.
+double furnitureElevationM(FurniturePlacement f) =>
+    f.elevationM ?? furnitureDef(f.icon).elevation;
+
+const _onWorktop = {'stove', 'kitchen-sink', 'oven', 'microwave', 'small-appliance', 'power-strip'};
+
+/// [items] in the order to draw them on the plan: floor items before
+/// wall-mounted ones, and bigger before smaller -- so a hob or sink shows
+/// on top of the worktop it sits in, and a rug under the sofa.
+List<FurniturePlacement> furnitureDrawOrder(Iterable<FurniturePlacement> items) {
+  double area(FurniturePlacement f) {
+    final def = furnitureDef(f.icon);
+    return (f.widthM ?? def.w) * (f.depthM ?? def.d);
+  }
+
+  // Floor items, then things set into or onto a worktop, then wall-mounted.
+  int tier(FurniturePlacement f) => furnitureElevationM(f) >= 1.2
+      ? 2
+      : _onWorktop.contains(canonicalFurnitureType(f.icon))
+          ? 1
+          : 0;
+
+  return [...items]..sort((a, b) {
+      final t = tier(a).compareTo(tier(b));
+      if (t != 0) return t;
+      // Higher up is drawn later: a hob over the oven below it.
+      final up = furnitureElevationM(a).compareTo(furnitureElevationM(b));
+      return up != 0 ? up : area(b).compareTo(area(a));
+    });
+}
+
+/// The item's own height, in metres.
+double furnitureHeightM(FurniturePlacement f) => f.heightM ?? furnitureDef(f.icon).h;
+
 /// The footprint of a placed item in metres, as drawn on the plan (width
 /// along x, depth along y) -- swapped when it's rotated 90/270 degrees.
 ({double w, double d}) furnitureFootprintM(FurniturePlacement f) {
@@ -81,21 +144,23 @@ FurnitureDef furnitureDef(String type) =>
 /// mapped to the furniture types that count as that object, in order of
 /// preference.
 const Map<String, List<String>> kHazardAnchorTypes = {
-  'stove': ['stove'],
+  'stove': ['stove', 'oven', 'cooker-hood'],
   'sink': ['kitchen-sink', 'washbasin'],
   'fridge': ['fridge'],
-  'counter': ['kitchen-base', 'kitchen-sink', 'stove', 'dishwasher'],
+  'counter': ['kitchen-base', 'kitchen-sink', 'stove', 'dishwasher', 'microwave', 'small-appliance'],
   'bed': ['bed-1600', 'bed-900'],
   'nightstand': ['nightstand', 'bed-1600', 'bed-900'],
   'sofa': ['sofa', 'armchair'],
-  'tv': ['tv-stand'],
+  'tv': ['tv-stand', 'wall-tv'],
   'desk': ['desk', 'dresser'],
   'table': ['dining-4', 'coffee-table', 'desk'],
   'wardrobe': ['wardrobe', 'dresser', 'bookcase'],
   'bathtub': ['bathtub', 'shower'],
   'shower': ['shower', 'bathtub'],
   'toilet': ['toilet'],
-  'washer': ['washer', 'dishwasher'],
+  'washer': ['washer', 'dryer', 'dishwasher'],
+  'heater': ['heater', 'water-heater', 'air-conditioner'],
+  'socket': ['power-strip'],
 };
 
 /// Anchors that aren't a furniture item but a part of the room itself.

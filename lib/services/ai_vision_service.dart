@@ -24,7 +24,9 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import 'furniture_catalog.dart';
+import 'hazard_categories.dart';
 import 'image_header.dart';
+import 'room_layout_detection.dart';
 
 class DetectedHazard {
   final String type;
@@ -42,6 +44,9 @@ class DetectedHazard {
   /// the image width/height. Null when the engine can't see the photo.
   final List<double>? imageBox;
 
+  /// One of kHazardCategories (null from the offline engine).
+  final String? category;
+
   DetectedHazard({
     required this.type,
     required this.severity,
@@ -51,6 +56,7 @@ class DetectedHazard {
     this.relY = 0.5,
     this.anchor,
     this.imageBox,
+    this.category,
   });
 }
 
@@ -65,11 +71,32 @@ class DetectedFurniture {
   final double relY;
   final int rotation;
 
+  /// What the AI called it, where it saw it in the photo ([x0, y0, x1, y1]
+  /// fractions), and its real size / height above the floor in metres --
+  /// null when not reported.
+  final String? label;
+  final List<double>? imageBox;
+  final double? widthM;
+  final double? depthM;
+  final double? heightM;
+  final double? elevationM;
+
+  /// True when the AI said its back is against a wall (it is then kept
+  /// flush with that wall).
+  final bool againstWall;
+
   DetectedFurniture({
     required this.type,
     required this.relX,
     required this.relY,
     this.rotation = 0,
+    this.label,
+    this.imageBox,
+    this.widthM,
+    this.depthM,
+    this.heightM,
+    this.elevationM,
+    this.againstWall = true,
   });
 }
 
@@ -82,7 +109,23 @@ class RoomLayoutResult {
   final double? depthM;
   final List<DetectedFurniture> furniture;
 
-  RoomLayoutResult({this.widthM, this.depthM, this.furniture = const []});
+  /// True when a live AI analysed the photo (false: offline engine or a
+  /// failed call, so the room gets its standard layout).
+  final bool aiDetected;
+
+  /// Why the live AI couldn't analyse the photo, if it failed.
+  final String? failure;
+
+  RoomLayoutResult({
+    this.widthM,
+    this.depthM,
+    this.furniture = const [],
+    this.aiDetected = false,
+    this.failure,
+  });
+
+  RoomLayoutResult withFailure(String? why) => RoomLayoutResult(
+      widthM: widthM, depthM: depthM, furniture: furniture, aiDetected: aiDetected, failure: why);
 }
 
 class NameplateResult {
@@ -99,13 +142,52 @@ class NameplateResult {
   });
 }
 
+/// Display name of an AI engine id ('claude', 'gemini', 'groq', ...).
+String aiEngineName(String? id) => switch (id) {
+      'claude' => 'Claude Vision',
+      'gemini' => 'Google Gemini',
+      'groq' => 'Groq',
+      _ => 'the offline demo engine',
+    };
+
+/// Readable name of an AI model id, e.g. 'gemini-3.5-flash-lite' ->
+/// 'Gemini 3.5 Flash-Lite', 'claude-opus-5-5' -> 'Claude Opus 5.5',
+/// 'qwen/qwen3.8-27b' -> 'Qwen3.8 27B (Groq)'.
+String aiModelName(String? engine, String? model) {
+  if (model == null || model.isEmpty) return aiEngineName(engine);
+  String cap(String w) => w.isEmpty ? w : w[0].toUpperCase() + w.substring(1);
+  if (model.startsWith('gemini-')) {
+    final p = model.substring(7).split('-'); // 3.5 flash lite
+    return 'Gemini ${p.first} ${p.skip(1).map(cap).join('-')}'.trim();
+  }
+  if (model.startsWith('claude-')) {
+    final p = model.substring(7).split('-'); // opus 5 5
+    final name = p.takeWhile((w) => int.tryParse(w) == null).map(cap).join(' ');
+    final version = p.skipWhile((w) => int.tryParse(w) == null).join('.');
+    return 'Claude $name $version'.trim();
+  }
+  if (engine == 'groq') {
+    final p = model.split('/').last.split('-');
+    return '${cap(p.first)} ${p.skip(1).map((w) => w.toUpperCase()).join(' ')} (Groq)'
+        .replaceAll('  ', ' ');
+  }
+  return model;
+}
+
 abstract class AIVisionService {
+  /// Which engine this is: 'claude', 'gemini', 'groq' or 'offline-demo'.
+  String get engineId;
+
   /// Which engine produced the last analyseRoomImage result: 'claude',
-  /// 'gemini' or 'offline-demo'.
+  /// 'gemini', 'groq' or 'offline-demo'.
   String get lastSource;
 
   /// Why the last call fell back to the offline engine, if it did.
   String? get lastFailure;
+
+  /// The exact model behind the last analyseRoomImage result (e.g.
+  /// 'gemini-3.5-flash-lite'), or null for the offline engine.
+  String? get lastModel;
 
   Future<List<DetectedHazard>> analyseRoomImage({
     required String roomType,
@@ -270,7 +352,13 @@ int _seedFromBytes(Uint8List bytes, [int salt = 0]) {
 /// where they are in the image (DetectedHazard.imageBox stays null).
 class MockAIVisionService implements AIVisionService {
   @override
+  String get engineId => 'offline-demo';
+
+  @override
   String get lastSource => 'offline-demo';
+
+  @override
+  String? get lastModel => null;
 
   @override
   String? get lastFailure => null;
@@ -450,11 +538,16 @@ Rules:
   practical "recommendation".
 
 For each finding:
+- "type": a short plain-English name of the hazard as a homeowner would read
+  it, e.g. "Fridge next to the oven" or "Knife rack within reach" -- never a
+  category id such as "appliance_heat".
 - "box": $boxInstruction
 - "relX"/"relY": where it is on a TOP-DOWN floor plan of the room, with the
   camera at the bottom edge looking towards the top edge: relX runs left (0)
   to right (1), relY from the far wall (0) to the camera (1).
-- "anchor": the object it is on or next to.''';
+- "anchor": the object it is on or next to.
+- "category": the closest of these hazard categories:
+${hazardCategoriesPromptList()}''';
 }
 
 /// Live backend that calls the Anthropic Claude Vision API, per Section
@@ -464,10 +557,16 @@ For each finding:
 /// [lastSource] / [lastFailure] record when that happened, so the app can
 /// say so instead of passing simulated results off as real ones.
 class ClaudeVisionService implements AIVisionService {
+  @override
+  String get engineId => 'claude';
+
   final String apiKey;
   final MockAIVisionService _fallback = MockAIVisionService();
   static const _endpoint = 'https://api.anthropic.com/v1/messages';
   static const _model = 'claude-opus-5-5';
+
+  @override
+  String? get lastModel => lastSource == 'claude' ? _model : null;
 
   @override
   String lastSource = 'claude';
@@ -611,7 +710,11 @@ class ClaudeVisionService implements AIVisionService {
       'hazards': {
         'type': 'array',
         'items': _object({
-          'type': {'type': 'string', 'description': 'Short hazard name'},
+          'type': {
+            'type': 'string',
+            'description': 'Plain-English hazard name for the homeowner, e.g. '
+                '"Fridge next to the oven" (not a category id)',
+          },
           'severity': {
             'type': 'string',
             'enum': ['low', 'moderate', 'high', 'critical'],
@@ -629,6 +732,10 @@ class ClaudeVisionService implements AIVisionService {
           'anchor': {
             'type': 'string',
             'enum': [...kAllHazardAnchors, 'other'],
+          },
+          'category': {
+            'type': 'string',
+            'enum': kHazardCategories.keys.toList(),
           },
           'kind': {
             'type': 'string',
@@ -657,6 +764,7 @@ class ClaudeVisionService implements AIVisionService {
           relY: (e['relY'] as num).toDouble().clamp(0.0, 1.0),
           anchor: kAllHazardAnchors.contains(e['anchor']) ? e['anchor'] as String : null,
           imageBox: locatedHazardBox(e['kind'], [x0, y0, x1, y1]),
+          category: normalizeHazardCategory(e['category'] as String?, e['type'] as String),
         );
       }).toList();
       lastSource = 'claude';
@@ -711,58 +819,19 @@ read, and set "recognised" to false if the label is unreadable.''';
     required String roomType,
     required Uint8List imageBytes,
   }) async {
-    final types = kFurnitureCatalog.map((d) => d.type).toList();
-    final prompt = '''
-You are mapping a room for a 2D floor plan. This photo shows a $roomType.
-1. Estimate the room's floor size in metres: widthM (left-right as seen
-   from the camera) and depthM (from the camera to the far wall).
-2. Find every major piece of furniture / fixture visible and place it on a
-   TOP-DOWN plan of the room, where the camera stands at the bottom edge
-   looking towards the top edge. relX runs left (0) to right (1); relY runs
-   from the far wall (0) to the camera (1). Give each item's CENTRE.
-   "rotation" says which wall the item's back faces: 0 = far (top) wall,
-   90 = right wall, 180 = near (bottom) wall, 270 = left wall.''';
     final result = await _call(
-      prompt,
+      roomLayoutPrompt(roomType, kLayoutBoxObjectInstruction),
       imageBytes,
-      _object({
-        'widthM': {'type': 'number'},
-        'depthM': {'type': 'number'},
-        'furniture': {
-          'type': 'array',
-          'items': _object({
-            'type': {'type': 'string', 'enum': types},
-            'relX': {'type': 'number'},
-            'relY': {'type': 'number'},
-            'rotation': {
-              'type': 'integer',
-              'enum': [0, 90, 180, 270],
-            },
-          }),
-        },
-      }),
+      roomLayoutSchema(kLayoutBoxObjectSchema),
     );
-    if (result == null) {
-      return _fallback.analyseRoomLayout(roomType: roomType, imageBytes: imageBytes);
+    if (result != null) {
+      try {
+        return parseRoomLayout(result);
+      } catch (e) {
+        lastFailure = 'Unexpected room layout answer: $e';
+      }
     }
-    try {
-      double dim(Object? v) => (v as num).toDouble().clamp(1.5, 12.0);
-      final furniture = (result['furniture'] as List)
-          .whereType<Map>()
-          .map((e) => DetectedFurniture(
-                type: e['type'] as String,
-                relX: (e['relX'] as num).toDouble().clamp(0.0, 1.0),
-                relY: (e['relY'] as num).toDouble().clamp(0.0, 1.0),
-                rotation: (e['rotation'] as num).toInt() % 360,
-              ))
-          .toList();
-      return RoomLayoutResult(
-        widthM: dim(result['widthM']),
-        depthM: dim(result['depthM']),
-        furniture: furniture,
-      );
-    } catch (_) {
-      return _fallback.analyseRoomLayout(roomType: roomType, imageBytes: imageBytes);
-    }
+    final offline = await _fallback.analyseRoomLayout(roomType: roomType, imageBytes: imageBytes);
+    return offline.withFailure(lastFailure ?? 'unknown error');
   }
 }

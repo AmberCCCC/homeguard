@@ -7,15 +7,42 @@
          4.3.2, 4.3.5, 4.3.8). -->
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
-    <!-- Microphone access, reserved for the FYP2 on-device YAMNet Sound
-         Guardian integration (Section 2.3.4); the current build simulates
-         detections and does not record audio. -->
+    <!-- Microphone access for Sound Guardian (on-device YAMNet). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- Sound Guardian keeps listening in the background / with the screen
+         off through a microphone foreground service (with a notification). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+    <!-- Re-schedules maintenance reminders after the phone restarts. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
 
     <application
-        android:label="HomeGuard AI"
+        android:label="Home Safety Inspection System"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <!-- Do not rename: used by flutter_foreground_task. -->
+        <service
+            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
+            android:foregroundServiceType="microphone"
+            android:exported="false"/>
+        <!-- Required by flutter_local_notifications: without these, scheduled
+             maintenance reminders never appear. -->
+        <receiver
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"
+            android:exported="false"/>
+        <receiver
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+        </receiver>
         <activity
             android:name=".MainActivity"
             android:exported="true"

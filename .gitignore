@@ -49,3 +49,18 @@ lib/config/local_secrets.dart
 
 # Firebase CLI local cache
 .firebase/
+
+# Cached AI answers from tool/evaluate_hazards.dart
+eval/results/cache/
+
+# Sound Guardian evaluation downloads
+sound_eval_work/
+
+# Apps Script copy with the mailer secret filled in -- never commit.
+tool/gmail_invite_mailer.local.gs
+
+# Temporary copy made by tool/build_hosting.ps1 (contains real keys).
+lib/config/local_secrets.dart.bak_hosting
+
+# rules test dependencies
+tool/rules_test/node_modules/

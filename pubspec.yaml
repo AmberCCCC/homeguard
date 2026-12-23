@@ -1,5 +1,5 @@
 name: homeguard_ai
-description: "HomeGuard AI: An AI-Powered Preventive Home Safety Inspection System"
+description: "Home Safety Inspection System: An AI-Powered Preventive Home Safety Application"
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -67,6 +67,17 @@ dependencies:
   # mobile and in an <iframe> (via package:web) on the web build.
   webview_flutter: ^4.10.0
   web: ^1.1.0
+  record: ^7.1.2
+  tflite_flutter: ^0.12.1
+  flutter_foreground_task: ^11.0.3
+  flutter_local_notifications: 19.4.2
+  timezone: ^0.10.0
+
+# flutter_local_notifications' Linux implementation (dbus) still asks for
+# xml 6, which would drag pdf/image/archive back to incompatible versions.
+# Linux isn't a target, and dbus works with xml 7.
+dependency_overrides:
+  xml: ^7.0.1
 
 dev_dependencies:
   flutter_test:
@@ -93,6 +104,42 @@ flutter:
   assets:
     - assets/plan3d/
     - assets/plan3d/models/
+    - assets/twin/
+    - assets/sound/
+    - assets/guide/
+
+  # "Sentinel" UI typography (SIL OFL, see assets/fonts/LICENSE.md):
+  # Chakra Petch for display text, Manrope for body, JetBrains Mono for
+  # small technical labels. Bundled so the app works offline.
+  fonts:
+    - family: ChakraPetch
+      fonts:
+        - asset: assets/fonts/ChakraPetch-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/ChakraPetch-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/ChakraPetch-Bold.ttf
+          weight: 700
+    - family: Manrope
+      fonts:
+        - asset: assets/fonts/Manrope-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Manrope-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Manrope-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Manrope-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Manrope-ExtraBold.ttf
+          weight: 800
+    - family: JetBrainsMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/JetBrainsMono-SemiBold.ttf
+          weight: 600
 
   # To add assets to your application, add an assets section, like this:
   # assets:

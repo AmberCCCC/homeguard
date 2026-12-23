@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_theme.dart';
 
-/// Circular Safety Score indicator shown on the dashboard, matching the
-/// "87 / SAFETY SCORE" ring in the Section 5.2.2 prototype.
+/// Household Safety Score ring: 72 ticks that light up to the score in the
+/// risk colour, with the number in the display face. Animates on change.
 class SafetyScoreGauge extends StatelessWidget {
   final int score;
   final double size;
@@ -13,32 +13,33 @@ class SafetyScoreGauge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final clamped = score.clamp(0, 100);
+    final color = AppColors.forScore(clamped);
     return SizedBox(
       width: size,
       height: size,
-      child: CustomPaint(
-        painter: _GaugePainter(score: score.clamp(0, 100)),
-        child: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '$score',
-                style: TextStyle(
-                  fontSize: size * 0.3,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: clamped.toDouble()),
+        duration: const Duration(milliseconds: 1100),
+        curve: Curves.easeOutCubic,
+        builder: (context, v, _) => CustomPaint(
+          painter: _TickRingPainter(value: v, color: color),
+          child: Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '${v.round()}',
+                  style: AppFonts.displayStyle(size * 0.3,
+                      weight: FontWeight.w700),
                 ),
-              ),
-              Text(
-                'SAFETY SCORE',
-                style: TextStyle(
-                  fontSize: size * 0.07,
-                  letterSpacing: 0.6,
-                  color: Colors.white.withValues(alpha: 0.8),
-                ),
-              ),
-            ],
+                if (size >= 110)
+                  Text(
+                    'SAFETY SCORE',
+                    style: AppFonts.label(size: math.max(7, size * 0.062)),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -46,52 +47,39 @@ class SafetyScoreGauge extends StatelessWidget {
   }
 }
 
-class _GaugePainter extends CustomPainter {
-  final int score;
-  _GaugePainter({required this.score});
+class _TickRingPainter extends CustomPainter {
+  final double value;
+  final Color color;
+  _TickRingPainter({required this.value, required this.color});
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
-    final radius = size.width / 2 - 6;
-    const startAngle = -math.pi / 2;
-
-    final track = Paint()
-      ..color = Colors.white.withValues(alpha: 0.18)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 8
-      ..strokeCap = StrokeCap.round;
-    canvas.drawCircle(center, radius, track);
-
-    final color = AppColors.forRiskLevel(
-      score >= 90
-          ? 'Excellent'
-          : score >= 75
-              ? 'Good'
-              : score >= 60
-                  ? 'Moderate'
-                  : score >= 40
-                      ? 'High Risk'
-                      : 'Critical',
-    );
-
-    final progress = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 8
-      ..strokeCap = StrokeCap.round;
-
-    final sweep = 2 * math.pi * (score / 100);
-    canvas.drawArc(
-      Rect.fromCircle(center: center, radius: radius),
-      startAngle,
-      sweep,
-      false,
-      progress,
-    );
+    final c = size.center(Offset.zero);
+    final r = size.width / 2;
+    const n = 72;
+    final lit = (value / 100 * n).round();
+    final tickLen = math.max(4.0, r * 0.13);
+    final paint = Paint()
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = math.max(1.6, r * 0.035);
+    for (var i = 0; i < n; i++) {
+      final a = -math.pi / 2 + i / n * 2 * math.pi;
+      final dir = Offset(math.cos(a), math.sin(a));
+      final on = i < lit;
+      paint.color = on ? color : Colors.white.withValues(alpha: 0.09);
+      canvas.drawLine(c + dir * (r - 2), c + dir * (r - 2 - tickLen), paint);
+    }
+    // thin inner hairline
+    canvas.drawCircle(
+        c,
+        r - tickLen - 7,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..color = Colors.white.withValues(alpha: 0.07));
   }
 
   @override
-  bool shouldRepaint(covariant _GaugePainter oldDelegate) =>
-      oldDelegate.score != score;
+  bool shouldRepaint(covariant _TickRingPainter old) =>
+      old.value != value || old.color != color;
 }

@@ -8,6 +8,7 @@ import '../screens/auth/login_register_screen.dart';
 import '../screens/dashboard/safety_dashboard_screen.dart';
 import '../screens/family/family_group_screen.dart';
 import '../screens/floorplan/floor_plan_screen.dart';
+import '../screens/guide/user_guide_screen.dart';
 import '../screens/inspector/ai_safety_inspector_screen.dart';
 import '../screens/inspector/inspection_detail_screen.dart';
 import '../screens/inspector/inspection_history_screen.dart';
@@ -86,6 +87,14 @@ GoRouter buildRouter(AppState appState) {
           GoRoute(
             path: '/settings',
             builder: (context, state) => const SettingsScreen(),
+          ),
+          GoRoute(
+            path: '/more',
+            builder: (context, state) => const MoreScreen(),
+          ),
+          GoRoute(
+            path: '/guide',
+            builder: (context, state) => const UserGuideScreen(),
           ),
         ],
       ),

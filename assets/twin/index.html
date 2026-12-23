@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HomeGuard digital twin</title>
+<!--
+  Dashboard "digital twin": the household floor plan as a holographic model
+  under a protective shield dome. Rooms are tinted by their latest safety
+  score; hazards stand as coloured beacons. Hover a room to see its score,
+  click it to open it in the app (the host is told via postMessage on the web
+  or the "HG" JavaScript channel in the mobile WebView). Drag to orbit.
+-->
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:transparent;font-family:Manrope,system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+  canvas.drag{cursor:grabbing}
+  #tip{position:fixed;pointer-events:none;transform:translate(-50%,calc(-100% - 16px));padding:8px 11px;border-radius:10px;
+    background:#22252d;border:1px solid var(--c,#5cc8dc);color:#eceef2;font-size:12px;white-space:nowrap;opacity:0;transition:opacity .15s}
+  #tip.on{opacity:1}
+  #tip b{display:block;font:600 12.5px 'Chakra Petch',system-ui;letter-spacing:.06em;text-transform:uppercase;color:var(--c,#5cc8dc)}
+  #tip span{color:#8a909c;font-size:11px}
+  #hint{position:fixed;left:12px;bottom:10px;font:500 10px 'JetBrains Mono',monospace;letter-spacing:.14em;color:#5f6570;text-transform:uppercase}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="tip"></div>
+<div id="hint">Drag to orbit · tap a room</div>
+<script type="module">
+import * as THREE from 'three';
+
+const RISK = s => s == null ? '#5cc8dc' : s >= 90 ? '#4fb38a' : s >= 75 ? '#6cbf8e' : s >= 60 ? '#d9b45a' : s >= 40 ? '#e08a5a' : '#e05a66';
+const RISKL = s => s == null ? 'Not inspected yet' : s >= 90 ? 'Excellent' : s >= 75 ? 'Good' : s >= 60 ? 'Moderate' : s >= 40 ? 'High Risk' : 'Critical';
+
+const post = msg => {
+  try { if (window.HG && window.HG.postMessage) { window.HG.postMessage(JSON.stringify(msg)); return; } } catch (_) {}
+  try { window.parent && window.parent !== window && window.parent.postMessage(msg, '*'); } catch (_) {}
+};
+
+// soft round sprite for halos
+const DOT = (() => { const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d');
+  const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(.35, 'rgba(255,255,255,.35)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c); })();
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(36, 1, .1, 200);
+const world = new THREE.Group(); scene.add(world);
+
+const grid = new THREE.PolarGridHelper(11, 24, 8, 96, '#2a3446', '#1b222e');
+grid.material.transparent = true; grid.material.opacity = .55; world.add(grid);
+
+let shieldColor = new THREE.Color('#d9b45a');
+const shieldMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+  uniforms: { uColor: { value: shieldColor.clone() }, uTime: { value: 0 }, uR: { value: 7 } },
+  vertexShader: `varying vec3 vN; varying vec3 vV; varying float vY;
+    void main(){ vec4 wp = modelMatrix*vec4(position,1.); vY = position.y; vN = normalize(normalMatrix*normal); vec4 mv = viewMatrix*wp; vV = normalize(-mv.xyz); gl_Position = projectionMatrix*mv; }`,
+  fragmentShader: `uniform vec3 uColor; uniform float uTime; uniform float uR; varying vec3 vN; varying vec3 vV; varying float vY;
+    void main(){ float f = pow(1.0-abs(dot(vN,vV)),2.4);
+      float bands = smoothstep(.92,1.,sin(vY*12.-uTime*1.4)*.5+.5);
+      float sweep = 1.-smoothstep(0.,.25,abs(mod(uTime*.8,uR*1.3)-vY));
+      float a = (f*.55 + bands*.06 + sweep*.22 + .01);
+      gl_FragColor = vec4(uColor*(.5+f+sweep*.8), a); }`,
+});
+const shield = new THREE.Mesh(new THREE.SphereGeometry(7, 64, 32, 0, Math.PI * 2, 0, Math.PI / 2), shieldMat);
+world.add(shield);
+const ring = new THREE.Mesh(new THREE.TorusGeometry(7.3, .018, 6, 160), new THREE.MeshBasicMaterial({ color: '#d9b45a', transparent: true, opacity: .6 }));
+ring.rotation.x = Math.PI / 2; world.add(ring);
+// cinematic extras: a second partial ring and rising dust
+const ringB = new THREE.Mesh(new THREE.TorusGeometry(8.1, .012, 6, 160, Math.PI * 1.3), new THREE.MeshBasicMaterial({ color: '#5cc8dc', transparent: true, opacity: 0 }));
+ringB.rotation.x = Math.PI / 2; world.add(ringB);
+const DUSTN = 700, dpos = new Float32Array(DUSTN * 3);
+for (let i = 0; i < DUSTN; i++) { const a = Math.random() * 6.283, rr = 1.5 + Math.random() * 10; dpos.set([Math.cos(a) * rr, Math.random() * 8, Math.sin(a) * rr], i * 3); }
+const dgeo = new THREE.BufferGeometry(); dgeo.setAttribute('position', new THREE.BufferAttribute(dpos, 3));
+const dust = new THREE.Points(dgeo, new THREE.PointsMaterial({ size: .08, map: DOT, color: '#6fdcff', transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+world.add(dust);
+let fx = 'balanced', intro = false;
+
+let house = null;      // { group, parts: {id:{floor,outline,base,name,score}}, hits:[], pins:[] }
+let spin = new THREE.Group(); world.add(spin);
+let build = 0;
+
+function wallBoxes(w) {
+  // split a wall at its openings; doors keep a lintel above 2.1 m
+  const len = Math.hypot(w.bx - w.ax, w.bz - w.az); if (len < .02) return [];
+  const ux = (w.bx - w.ax) / len, uz = (w.bz - w.az) / len;
+  const ops = (w.openings || []).map(o => [Math.max(0, o.s), Math.min(len, o.e), o]).sort((a, b) => a[0] - b[0]);
+  const out = []; let cur = 0;
+  const seg = (s, e, y0, y1, open) => { if (e - s > .01) out.push({ s, e, y0, y1, open }); };
+  for (const [s, e, o] of ops) { seg(cur, s, 0, 2.6); seg(s, e, o.door ? 2.1 : 0, o.door ? 2.6 : .9, true); if (!o.door) seg(s, e, 2.2, 2.6, true); cur = Math.max(cur, e); }
+  seg(cur, len, 0, 2.6);
+  return out.map(b => ({ ...b, cx: w.ax + ux * (b.s + b.e) / 2, cz: w.az + uz * (b.s + b.e) / 2, len: b.e - b.s, ang: Math.atan2(uz, ux), t: Math.max(.08, w.t || .12) }));
+}
+
+function buildHouse(S) {
+  const g = new THREE.Group(); const parts = {}; const hits = []; const pins = []; const mats = [];
+  const M = m => { m.userData.base = m.opacity; mats.push(m); return m; };
+  for (const r of S.rooms || []) {
+    const col = new THREE.Color(RISK(r.score));
+    const fl = new THREE.Mesh(new THREE.PlaneGeometry(Math.max(.05, r.w - .04), Math.max(.05, r.d - .04)),
+      M(new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: .09, depthWrite: false, side: THREE.DoubleSide })));
+    fl.rotation.x = -Math.PI / 2; fl.position.set(r.x + r.w / 2, .01, r.z + r.d / 2); g.add(fl);
+    const ol = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(Math.max(.05, r.w - .12), Math.max(.05, r.d - .12))),
+      M(new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: .6 })));
+    ol.rotation.x = -Math.PI / 2; ol.position.set(r.x + r.w / 2, .02, r.z + r.d / 2); g.add(ol);
+    const hit = new THREE.Mesh(new THREE.BoxGeometry(r.w, 2.6, r.d), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, colorWrite: false }));
+    hit.position.set(r.x + r.w / 2, 1.3, r.z + r.d / 2); hit.userData.roomId = r.id; g.add(hit); hits.push(hit);
+    parts[r.id] = { floor: fl.material, outline: ol.material, base: col, name: r.name, score: r.score, hazards: r.hazards || 0 };
+  }
+  for (const w of S.walls || []) for (const b of wallBoxes(w)) {
+    const geo = new THREE.BoxGeometry(b.len, b.y1 - b.y0, b.t);
+    const e = new THREE.LineSegments(new THREE.EdgesGeometry(geo), M(new THREE.LineBasicMaterial({ color: '#5cc8dc', transparent: true, opacity: b.open ? .3 : .5 })));
+    e.position.set(b.cx, (b.y0 + b.y1) / 2, b.cz); e.rotation.y = -b.ang; g.add(e);
+    const f = new THREE.Mesh(geo, M(new THREE.MeshBasicMaterial({ color: '#5cc8dc', transparent: true, opacity: .045, depthWrite: false, blending: THREE.AdditiveBlending })));
+    f.position.copy(e.position); f.rotation.copy(e.rotation); g.add(f);
+  }
+  for (const f of S.furniture || []) {
+    const h = Math.max(.05, Math.min(f.h || .5, 2.5 - (f.elev || 0)));
+    const geo = new THREE.BoxGeometry(f.w || .5, h, f.d || .5);
+    const e = new THREE.LineSegments(new THREE.EdgesGeometry(geo), M(new THREE.LineBasicMaterial({ color: '#d9b45a', transparent: true, opacity: .28 })));
+    e.position.set(f.x, (f.elev || 0) + h / 2, f.z); e.rotation.y = -((f.rot || 0) * Math.PI / 180); g.add(e);
+  }
+  for (const hz of S.hazards || []) {
+    const color = new THREE.Color(hz.color || '#e05a66'), top = 1.9;
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(.015, .015, top, 6), M(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: .7, blending: THREE.AdditiveBlending, depthWrite: false })));
+    beam.position.set(hz.x, top / 2, hz.z); g.add(beam);
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(.13, 18, 12), M(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 1 })));
+    orb.position.set(hz.x, top, hz.z); g.add(orb);
+    const halo = new THREE.Sprite(M(new THREE.SpriteMaterial({ map: DOT, color, transparent: true, opacity: .75, blending: THREE.AdditiveBlending, depthWrite: false })));
+    halo.scale.setScalar(.8); halo.position.copy(orb.position); g.add(halo);
+    const rg = new THREE.Mesh(new THREE.RingGeometry(.18, .23, 36), M(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: .8, side: THREE.DoubleSide, depthWrite: false })));
+    rg.rotation.x = -Math.PI / 2; rg.position.set(hz.x, .04, hz.z); g.add(rg);
+    pins.push({ halo, ring: rg, seed: hz.x * 3.1 + hz.z });
+  }
+  return { group: g, parts, hits, pins, mats };
+}
+
+function demoScene() {
+  // shown until the app sends the household's plan
+  const R = (id, name, x, z, w, d, score) => ({ id, name, x, z, w, d, score });
+  return { rooms: [R('d1', 'Living Room', 0, 0, 5, 4, 88), R('d2', 'Kitchen', 5, 0, 3.4, 4, 66), R('d3', 'Bedroom', 0, 4, 4, 3.4, 92), R('d4', 'Bathroom', 4, 4, 4.4, 3.4, null)],
+    walls: [], furniture: [], hazards: [{ x: 6.6, z: 1.2, color: '#e08a5a' }], demo: true };
+}
+
+let current = null;
+function setScene(S) {
+  if (typeof S === 'string') { try { S = JSON.parse(S); } catch (_) { S = null; } }
+  // No household plan yet: show the demo house, but keep any display
+  // options the app sent (fx, intro, backdrop).
+  if (!S || !S.rooms || !S.rooms.length) S = Object.assign(demoScene(), S && typeof S === 'object' ? { fx: S.fx, intro: S.intro, backdrop: S.backdrop } : {});
+  current = S;
+  if (house) { spin.remove(house.group); house.group.traverse(o => { o.geometry && o.geometry.dispose(); }); }
+  house = buildHouse(S);
+  let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+  for (const r of S.rooms) { x0 = Math.min(x0, r.x); z0 = Math.min(z0, r.z); x1 = Math.max(x1, r.x + r.w); z1 = Math.max(z1, r.z + r.d); }
+  house.group.position.set(-(x0 + x1) / 2, 0, -(z0 + z1) / 2);
+  spin.add(house.group);
+  const span = Math.max(x1 - x0, z1 - z0, 1); spin.scale.setScalar(9 / span);
+  if (S.shield) shieldColor = new THREE.Color(S.shield);
+  fx = S.fx || fx; intro = !!S.intro;
+  document.getElementById('hint').style.display = intro || S.backdrop ? 'none' : '';
+  // backdrop: decoration behind other UI (the phone login screen), so it
+  // just turns on its own and ignores the mouse / touch.
+  document.body.style.pointerEvents = S.backdrop ? 'none' : '';
+  build = 0;
+}
+window.hgSetScene = setScene;
+window.addEventListener('message', e => { const d = e.data; if (d && d.type === 'hg-scene') setScene(d.scene); if (d && d.type === 'hg-focus') focus = d.id || null; });
+
+// ---- interaction: orbit by drag, hover/tap rooms
+let ang = .7, el = .58, dist = 23, auto = true, dragging = false, moved = 0, lx = 0, ly = 0, hover = null, focus = null, lastInput = 0;
+const cv = renderer.domElement, tip = document.getElementById('tip');
+const ray = new THREE.Raycaster(), v2 = new THREE.Vector2();
+function pick(x, y) {
+  if (!house) return null; const r = cv.getBoundingClientRect();
+  v2.set((x - r.left) / r.width * 2 - 1, -((y - r.top) / r.height) * 2 + 1); ray.setFromCamera(v2, cam);
+  const hit = ray.intersectObjects(house.hits)[0]; return hit ? hit.object.userData.roomId : null;
+}
+function showTip(id, x, y) {
+  const p = id && house && house.parts[id];
+  if (!p) { tip.classList.remove('on'); return; }
+  const c = RISK(p.score);
+  tip.style.setProperty('--c', c);
+  tip.innerHTML = `<b>${p.name}</b>${p.score == null ? 'Not inspected yet' : `Score ${p.score} · ${RISKL(p.score)}`}${p.hazards ? `<br><span>${p.hazards} open hazard${p.hazards > 1 ? 's' : ''}</span>` : ''}`;
+  tip.style.left = x + 'px'; tip.style.top = y + 'px'; tip.classList.add('on');
+}
+cv.addEventListener('pointerdown', e => { dragging = true; moved = 0; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  lastInput = performance.now();
+  if (dragging) {
+    const dx = e.clientX - lx, dy = e.clientY - ly; moved += Math.abs(dx) + Math.abs(dy); lx = e.clientX; ly = e.clientY;
+    if (moved > 4) { cv.classList.add('drag'); ang -= dx * .008; el = Math.min(1.25, Math.max(.2, el + dy * .005)); showTip(null); return; }
+  }
+  const id = pick(e.clientX, e.clientY);
+  if (id !== hover) { hover = id; post({ type: 'hg-twin-hover', id }); }
+  showTip(id, e.clientX, e.clientY);
+});
+cv.addEventListener('pointerup', e => {
+  cv.classList.remove('drag'); dragging = false;
+  if (moved <= 6) { const id = pick(e.clientX, e.clientY); if (id && current && !current.demo) post({ type: 'hg-twin-room', id }); }
+});
+cv.addEventListener('pointerleave', () => { hover = null; showTip(null); });
+cv.addEventListener('wheel', e => { e.preventDefault(); dist = Math.min(40, Math.max(12, dist + e.deltaY * .02)); lastInput = performance.now(); }, { passive: false });
+
+function resize() { const w = innerWidth, h = innerHeight; renderer.setSize(w, h, false); cam.aspect = w / Math.max(1, h); cam.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+
+const clock = new THREE.Clock(); let t = 0;
+const RED = new THREE.Color('#e05a66');
+function frame() {
+  requestAnimationFrame(frame);
+  if (document.hidden) return;
+  const dt = Math.min(clock.getDelta(), .05); t += dt;
+  const spinRate = intro ? .32 : fx === 'minimal' ? 0 : .08;
+  if (!dragging && performance.now() - lastInput > 2500) ang += dt * spinRate;
+  const d = intro ? dist * .82 : focus ? dist * .7 : dist;
+  cam.position.set(Math.sin(ang) * d * Math.cos(el), Math.sin(el) * d + 1, Math.cos(ang) * d * Math.cos(el));
+  cam.lookAt(0, 1.2, 0);
+  if (house) {
+    build = Math.min(1, build + dt * .7); const eb = 1 - Math.pow(1 - build, 3);
+    spin.scale.y = spin.scale.x * Math.max(.001, eb);
+    for (const m of house.mats) m.opacity = m.userData.base * (.35 + .65 * eb);
+    for (const [id, p] of Object.entries(house.parts)) {
+      const hl = (id === hover ? .6 : 0) + (id === focus ? .7 : 0);
+      p.floor.opacity = p.floor.userData.base * (.35 + .65 * eb) + hl * .16;
+      p.outline.opacity = Math.min(1, p.outline.userData.base + hl * .5);
+    }
+    for (const p of house.pins) { const ph = (t * .8 + p.seed) % 1; p.halo.scale.setScalar(.8 * (1 + Math.sin(t * 4 + p.seed) * .22)); p.ring.scale.setScalar(1 + ph * 2); p.ring.material.opacity = (1 - ph) * .8; }
+  }
+  shieldMat.uniforms.uTime.value = t;
+  shieldMat.uniforms.uColor.value.lerp(shieldColor, .05);
+  ring.material.color.copy(shieldMat.uniforms.uColor.value); ring.rotation.z = t * .2;
+  const cine = fx === 'cinematic' || intro;
+  ringB.material.opacity += ((cine ? .5 : 0) - ringB.material.opacity) * .05; ringB.rotation.z = -t * .35; ringB.position.y = 1 + Math.sin(t * .8) * .8;
+  dust.material.opacity += ((cine ? .55 : fx === 'balanced' ? .12 : 0) - dust.material.opacity) * .05;
+  if (dust.material.opacity > .01) { dust.rotation.y = t * .02; const dp = dgeo.attributes.position; for (let i = 1; i < dp.array.length; i += 3) { dp.array[i] += dt * .15; if (dp.array[i] > 8) dp.array[i] = 0; } dp.needsUpdate = true; }
+  shieldMat.uniforms.uR.value = 7;
+  renderer.render(scene, cam);
+}
+setScene(window.__HG_SCENE__ || null);
+frame();
+post({ type: 'hg-twin-ready' });
+</script>
+</body>
+</html>

@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:homeguard_ai/models/models.dart';
 import 'package:homeguard_ai/providers/app_state.dart';
+import 'package:homeguard_ai/screens/floorplan/fire_drill_view.dart';
 import 'package:homeguard_ai/screens/floorplan/floor_plan_screen.dart';
 import 'package:homeguard_ai/services/firestore_service.dart';
 import 'package:homeguard_ai/services/floor_plan_service.dart';
@@ -167,6 +168,34 @@ void main() {
 
       await _tapText(tester, '3D');
       await _tapText(tester, '2D Plan');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  // The map used to get only the height left over by the status bar and the
+  // controls, which is zero in a short window, so it vanished.
+  for (final size in const [
+    Size(526, 459), // short browser window
+    Size(360, 640), // small phone
+    Size(740, 360), // phone in landscape
+    Size(1440, 900), // desktop
+  ]) {
+    testWidgets('fire drill map stays visible at ${size.width.toInt()}x${size.height.toInt()}',
+        (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final state = await _appState();
+      await tester.pumpWidget(MaterialApp(home: FireDrillScreen(appState: state)));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(tester.getSize(find.byType(InteractiveViewer)).height, greaterThanOrEqualTo(200));
+      // The controls must still be reachable.
+      await tester.ensureVisible(find.text('Play'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Play'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Pause'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }

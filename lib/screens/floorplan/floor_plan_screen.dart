@@ -6,19 +6,28 @@
 // can be selected and edited on the 2D plan; the 3D view always shows
 // the same scene.
 
+import 'dart:convert';
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart' show DateFormat;
 import 'package:provider/provider.dart';
 
 import '../../models/models.dart';
 import '../../providers/app_state.dart';
 import '../../services/floor_plan_service.dart';
 import '../../services/furniture_catalog.dart';
+import '../../services/insights_service.dart';
+import '../../services/sfx/sfx.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common_widgets.dart';
-import '../inspector/ai_safety_inspector_screen.dart' show roomTypes;
+import '../../widgets/detected_furniture_photo.dart';
+import '../../widgets/view_only_note.dart';
+import '../inspector/ai_safety_inspector_screen.dart'
+    show roomTypes, OtherablePicker;
+import 'fire_drill_view.dart';
 import 'furniture_symbols.dart';
 import 'plan_2d_view.dart';
 import 'plan_3d_view.dart';
@@ -31,11 +40,27 @@ class FloorPlanScreen extends StatefulWidget {
 }
 
 class _FloorPlanScreenState extends State<FloorPlanScreen> {
+  AppState? _app;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _app = context.read<AppState>();
+  }
+
+  @override
+  void dispose() {
+    // Leaving the floor plan returns time replay to "now".
+    _app?.resetTimeCursorQuietly();
+    super.dispose();
+  }
+
   bool _show3d = false;
   bool _editMode = false;
   bool _showHazards = true;
   String? _placingApplianceId;
   PlanSelection? _selection;
+  bool _redetecting = false;
 
   @override
   Widget build(BuildContext context) {
@@ -49,14 +74,16 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
             icon: Icons.map_outlined,
             title: 'No floor plan generated yet',
             message:
-                'Capture photos of each room and HomeGuard AI will measure '
+                'Capture photos of each room and Home Safety Inspection System will measure '
                 'them, detect the furniture and lay out an editable 2D and 3D '
                 'floor plan you can use to plan an emergency escape route.',
-            action: FilledButton.icon(
-              onPressed: () => _openGenerateDialog(context),
-              icon: const Icon(Icons.add_a_photo_rounded, size: 18),
-              label: const Text('Generate Floor Plan'),
-            ),
+            action: context.read<AppState>().canEditHousehold
+                ? FilledButton.icon(
+                    onPressed: () => _openGenerateDialog(context),
+                    icon: const Icon(Icons.add_a_photo_rounded, size: 18),
+                    label: const Text('Generate Floor Plan'),
+                  )
+                : const ViewOnlyNote(action: 'generate the floor plan'),
           ),
         ),
       );
@@ -143,6 +170,7 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
                   }
                 }),
               ),
+              if (appState.canEditHousehold) ...[
               OutlinedButton.icon(
                 onPressed: () => _openGenerateDialog(context),
                 icon: const Icon(Icons.refresh_rounded, size: 16),
@@ -151,9 +179,22 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
               FilledButton.icon(
                 onPressed: rooms.isEmpty
                     ? null
-                    : () => context.read<AppState>().generateEscapeRoute(),
+                    : () {
+                        final app = context.read<AppState>();
+                        if (!app.hasDefinedExit) {
+                          _promptMarkExit(context);
+                          return;
+                        }
+                        app.generateEscapeRoute();
+                      },
                 icon: const Icon(Icons.directions_run_rounded, size: 16),
                 label: const Text('Generate Escape Route'),
+              ),
+              ],
+              OutlinedButton.icon(
+                onPressed: rooms.isEmpty ? null : () => showFireDrill(context, appState),
+                icon: const Icon(Icons.local_fire_department_outlined, size: 16),
+                label: const Text('Fire Drill'),
               ),
             ],
           ),
@@ -165,7 +206,31 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
             '${rooms.fold<int>(0, (s, r) => s + appState.hazardsForRoom(r.roomId).length)} hazard(s)',
             style: const TextStyle(fontSize: 12, color: AppColors.textMuted),
           ),
+          if (appState.unreachableRoomIds.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.critical.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppColors.critical.withValues(alpha: 0.4)),
+              ),
+              child: Row(children: [
+                const Icon(Icons.warning_amber_rounded, color: AppColors.critical, size: 18),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '${appState.unreachableRoomIds.length} room(s) have no escape route — '
+                    'add a door connecting them so everyone can reach the exit.',
+                    style: const TextStyle(fontSize: 12.5, color: AppColors.ink),
+                  ),
+                ),
+              ]),
+            ),
+          ],
           const SizedBox(height: 12),
+          const _ReplayBar(),
           if (_placingApplianceId != null)
             Container(
               width: double.infinity,
@@ -195,14 +260,14 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
             child: Container(
               height: wide ? 640 : 460,
               decoration: BoxDecoration(
-                border: Border.all(color: Colors.black.withValues(alpha: 0.08)),
+                border: Border.all(color: AppColors.line2),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: _show3d
                   ? Plan3DView(scene: scene!)
                   : Plan2DView(
                       appState: appState,
-                      editMode: _editMode,
+                      editMode: _editMode && appState.canEditHousehold,
                       showHazards: _showHazards,
                       placingAppliance: _placingApplianceId != null,
                       selection: _selection,
@@ -267,11 +332,12 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
         ],
         SectionCard(
           title: 'Floor Plan Editor',
-          trailing: Text(_editMode ? 'Editing' : 'View only',
+          trailing: Text(_editMode ? 'Editing' : 'Viewing',
               style: const TextStyle(fontSize: 11, color: AppColors.textMuted)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (appState.canEditHousehold) ...[
               _PanelButton(
                 icon: Icons.add_photo_alternate_outlined,
                 label: 'Add room photos / regenerate',
@@ -318,12 +384,18 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
                 label: 'Place registered appliance',
                 onTap: () => _openPlaceApplianceSheet(context, appState),
               ),
+              ],
               _PanelButton(
                 icon: _showHazards ? Icons.visibility_outlined : Icons.visibility_off_outlined,
                 label: _showHazards ? 'Hide hazard markers' : 'Show hazard markers',
                 onTap: () => setState(() => _showHazards = !_showHazards),
               ),
-              if (appState.currentEscapePlan != null)
+              _PanelButton(
+                icon: Icons.local_fire_department_outlined,
+                label: 'Run fire drill simulation',
+                onTap: rooms.isEmpty ? () {} : () => showFireDrill(context, appState),
+              ),
+              if (appState.currentEscapePlan != null && appState.canEditHousehold)
                 _PanelButton(
                   icon: Icons.route_outlined,
                   label: 'Clear escape route',
@@ -377,7 +449,7 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
   Widget _buildSelectionCard(BuildContext context, AppState app, List<Room> rooms) {
     final sel = _selection!;
     final byId = {for (final r in rooms) r.roomId: r};
-    Widget actions(List<Widget> buttons) => _editMode
+    Widget actions(List<Widget> buttons) => _editMode && app.canEditHousehold
         ? Padding(
             padding: const EdgeInsets.only(top: 10),
             child: Wrap(spacing: 8, runSpacing: 8, children: buttons),
@@ -400,9 +472,41 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _InfoLine('Size', '${wM.toStringAsFixed(2)} × ${hM.toStringAsFixed(2)} m'),
             _InfoLine('Area', '${(wM * hM).toStringAsFixed(1)} m²'),
-            _InfoLine('Furniture', '${r.furniture.length} item(s)'),
+            _InfoLine(
+                'Furniture',
+                '${r.furniture.length} item(s)'
+                    '${r.furnitureSource == 'ai' ? ' · detected by AI from photo' : r.furnitureSource == 'template' ? ' · standard layout' : ''}'),
             _InfoLine('Hazards', '${app.hazardsForRoom(r.roomId).length}'),
             if (isExit) const _InfoLine('Exit', 'Escape route ends here'),
+            if (r.furnitureSource != 'ai' && r.layoutFailure != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'AI could not read the photo, so a standard layout is shown: ${r.layoutFailure}',
+                  style: const TextStyle(fontSize: 11.5, color: AppColors.high),
+                ),
+              ),
+            if (r.photoBase64 != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Wrap(spacing: 8, runSpacing: 8, children: [
+                  if (r.furniture.any((f) => f.detected))
+                    OutlinedButton.icon(
+                      onPressed: () => _showDetection(context, r),
+                      icon: const Icon(Icons.center_focus_strong_outlined, size: 16),
+                      label: const Text('View detection'),
+                    ),
+                  if (app.canEditHousehold)
+                  OutlinedButton.icon(
+                    onPressed: _redetecting ? null : () => _redetect(context, app, r),
+                    icon: _redetecting
+                        ? const SizedBox(
+                            width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.auto_awesome_outlined, size: 16),
+                    label: Text(_redetecting ? 'Detecting…' : 'Re-detect from photo'),
+                  ),
+                ]),
+              ),
             actions([
               OutlinedButton(onPressed: () => _renameRoom(context, r), child: const Text('Room type')),
               if (!isExit)
@@ -427,13 +531,18 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
         final r = byId[sel.roomId]!;
         final f = r.furniture.firstWhere((f) => f.furnitureId == sel.id);
         final def = furnitureDef(f.icon);
+        final elevation = furnitureElevationM(f);
         return SectionCard(
-          title: def.name,
+          title: furnitureName(f),
           trailing: close,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _InfoLine('Room', r.roomType),
+            if (f.label != null && f.label != def.name) _InfoLine('Type', def.name),
             _InfoLine('Size',
-                '${((f.widthM ?? def.w) * 100).round()} × ${((f.depthM ?? def.d) * 100).round()} × ${(def.h * 100).round()} cm'),
+                '${((f.widthM ?? def.w) * 100).round()} × ${((f.depthM ?? def.d) * 100).round()} × ${(furnitureHeightM(f) * 100).round()} cm'),
+            if (elevation > 0.05)
+              _InfoLine('Mounted', '${(elevation * 100).round()} cm above the floor'),
+            _InfoLine('Source', f.detected ? 'Detected by AI in the room photo' : 'Standard layout / added by hand'),
             _InfoLine('Facing', switch (f.rotation) {
               90 => 'Back to right wall',
               180 => 'Back to bottom wall',
@@ -514,6 +623,69 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
   }
 
   // ---------------------------------------------------------- dialogs
+
+  Future<void> _redetect(BuildContext context, AppState app, Room room) async {
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _redetecting = true);
+    final failure = await app.redetectRoomFurniture(room.roomId);
+    if (!mounted) return;
+    setState(() => _redetecting = false);
+    final n = room.furniture.where((f) => f.detected).length;
+    messenger.showSnackBar(SnackBar(
+      content: Text(failure == null
+          ? 'AI detected $n item(s) in the ${room.roomType} photo and placed them on the plan.'
+          : 'AI could not analyse the photo: $failure'),
+    ));
+  }
+
+  void _showDetection(BuildContext context, Room room) {
+    final bytes = base64Decode(room.photoBase64!);
+    final items = room.furniture.where((f) => f.detected).toList();
+    String? selected;
+    showDialog(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setLocal) => AlertDialog(
+          title: Text('${room.roomType}: what the AI detected'),
+          contentPadding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                DetectedFurniturePhoto(
+                  bytes: bytes,
+                  furniture: items,
+                  selectedId: selected,
+                  onSelect: (id) => setLocal(() => selected = id),
+                ),
+                const SizedBox(height: 8),
+                for (final f in items)
+                  ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    selected: f.furnitureId == selected,
+                    leading: SizedBox(
+                      width: 28,
+                      height: 28,
+                      child: CustomPaint(painter: _SymbolPreview(furnitureDef(f.icon))),
+                    ),
+                    title: Text(furnitureName(f)),
+                    subtitle: Text(
+                      '${((f.widthM ?? 0) * 100).round()} × ${((f.depthM ?? 0) * 100).round()} cm'
+                      '${furnitureElevationM(f) > 0.05 ? ' · ${(furnitureElevationM(f) * 100).round()} cm up' : ''}',
+                    ),
+                    onTap: () => setLocal(() => selected = f.furnitureId),
+                  ),
+              ]),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+          ],
+        ),
+      ),
+    );
+  }
   void _showHazardInfo(BuildContext context, Hazard h) {
     showDialog(
       context: context,
@@ -538,23 +710,47 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
     );
   }
 
+  void _promptMarkExit(BuildContext context) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Mark an exit first'),
+        content: const Text(
+          'No exit has been marked, so an escape route cannot be generated yet. '
+          'Please mark where people leave the home, then try again:\n\n'
+          '•  Add a door to "Outside" (a front/back door), or\n'
+          '•  Tap a room on the plan and choose "Set as exit".',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _renameRoom(BuildContext context, Room room) {
+    var name = room.roomType;
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Edit room'),
-        content: DropdownButtonFormField<String>(
-          initialValue: roomTypes.contains(room.roomType) ? room.roomType : roomTypes.first,
-          items: roomTypes.map((r) => DropdownMenuItem(value: r, child: Text(r))).toList(),
-          onChanged: (v) {
-            if (v == null) return;
-            room.roomType = v;
-            context.read<AppState>().updateRoom(room);
-            Navigator.pop(context);
-          },
+        content: OtherablePicker(
+          initial: room.roomType,
+          onChanged: (v) => name = v,
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () {
+              room.roomType = name;
+              context.read<AppState>().updateRoom(room);
+              Navigator.pop(context);
+            },
+            child: const Text('Save'),
+          ),
         ],
       ),
     );
@@ -567,10 +763,9 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Add room'),
-        content: DropdownButtonFormField<String>(
-          initialValue: type,
-          items: roomTypes.map((r) => DropdownMenuItem(value: r, child: Text(r))).toList(),
-          onChanged: (v) => type = v ?? type,
+        content: OtherablePicker(
+          initial: type,
+          onChanged: (v) => type = v,
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
@@ -750,7 +945,6 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
     }
     showModalBottomSheet(
       context: context,
-      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
@@ -875,11 +1069,11 @@ class _PanelButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = destructive
         ? AppColors.critical
-        : (active ? AppColors.navy : const Color(0xFF1A2333));
+        : (active ? ModuleColors.floorplan : AppColors.ink);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: active ? AppColors.gold.withValues(alpha: 0.14) : AppColors.offWhite,
+        color: active ? ModuleColors.floorplan.withValues(alpha: 0.14) : AppColors.inset,
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
@@ -945,15 +1139,51 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
     }
   }
 
+  /// Takes one room photo with the camera (the usual way on a phone).
+  Future<void> _takePhoto() async {
+    try {
+      final file = await ImagePicker()
+          .pickImage(source: ImageSource.camera, maxWidth: 800, imageQuality: 55);
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      setState(() => _photos
+          .add(_PickedRoomPhoto(bytes, roomTypes[_photos.length % roomTypes.length])));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open the camera.')),
+        );
+      }
+    }
+  }
+
   Future<void> _generate() async {
     if (_photos.isEmpty) return;
     setState(() => _generating = true);
+    final app = context.read<AppState>();
+    final messenger = ScaffoldMessenger.of(context);
     try {
-      await context.read<AppState>().generateFloorPlan(
-            _photos
-                .map((p) => FloorPlanGeneratorInput(roomType: p.roomType, imageBytes: p.bytes))
-                .toList(),
-          );
+      await app.generateFloorPlan(
+        _photos
+            .map((p) => FloorPlanGeneratorInput(roomType: p.roomType, imageBytes: p.bytes))
+            .toList(),
+      );
+      // Tell the homeowner which rooms show the furniture the AI found in
+      // their photos and which fell back to a standard layout (and why).
+      final photoRooms = app.currentRooms.where((r) => r.photoBase64 != null).toList();
+      final ai = photoRooms.where((r) => r.furnitureSource == 'ai').toList();
+      final failed = photoRooms.where((r) => r.furnitureSource != 'ai').toList();
+      final items = ai.fold<int>(0, (s, r) => s + r.furniture.where((f) => f.detected).length);
+      messenger.showSnackBar(SnackBar(
+        duration: Duration(seconds: failed.isEmpty ? 4 : 8),
+        content: Text([
+          if (ai.isNotEmpty)
+            'AI detected $items item(s) in ${ai.length} room photo(s) and placed them on the plan.',
+          for (final r in failed)
+            '${r.roomType}: standard layout used -- ${r.layoutFailure ?? 'AI could not analyse the photo'}. '
+                'Tap the room and choose "Re-detect from photo" to try again.',
+        ].join('\n')),
+      ));
       if (mounted) Navigator.pop(context);
     } catch (e) {
       if (!mounted) return;
@@ -976,16 +1206,27 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
           children: [
             const Text(
               'Add one photo per room, taken from the doorway facing into the '
-              'room. HomeGuard AI estimates each room\'s size, detects its '
+              'room. Home Safety Inspection System estimates each room\'s size, detects its '
               'furniture and where it stands, and builds an editable 2D and 3D '
               'floor plan. Existing hazards are pinned onto the matching rooms.',
               style: TextStyle(fontSize: 12.5, color: AppColors.textMuted),
             ),
             const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: _generating ? null : _pickPhotos,
-              icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
-              label: const Text('Add room photos'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: _generating ? null : _takePhoto,
+                  icon: const Icon(Icons.photo_camera_outlined, size: 18),
+                  label: const Text('Take photo'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _generating ? null : _pickPhotos,
+                  icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
+                  label: const Text('From gallery'),
+                ),
+              ],
             ),
             const SizedBox(height: 10),
             if (_photos.isNotEmpty)
@@ -1005,13 +1246,10 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
                         ),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: DropdownButtonFormField<String>(
-                            initialValue: p.roomType,
-                            items: roomTypes
-                                .map((r) => DropdownMenuItem(value: r, child: Text(r)))
-                                .toList(),
-                            onChanged: (v) => setState(() => p.roomType = v ?? p.roomType),
-                            decoration: const InputDecoration(isDense: true),
+                          child: OtherablePicker(
+                            initial: p.roomType,
+                            dense: true,
+                            onChanged: (v) => p.roomType = v,
                           ),
                         ),
                         IconButton(
@@ -1045,3 +1283,129 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
 
 int _photoCount(List<Room> rooms) =>
     rooms.where((r) => (r.photoBase64 ?? '').isNotEmpty).length;
+
+/// Time replay: scrub (or play) through the inspection history; the 2D
+/// plan, the 3D view and the dashboard twin show every room as it was
+/// after that inspection. View-only.
+class _ReplayBar extends StatefulWidget {
+  const _ReplayBar();
+
+  @override
+  State<_ReplayBar> createState() => _ReplayBarState();
+}
+
+class _ReplayBarState extends State<_ReplayBar> {
+  Timer? _timer;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _apply(AppState app, List<ScorePoint> h, int i) {
+    app.setTimeCursor(i >= h.length ? null : h[i].date);
+    Sfx.tone(700 + i * 70.0, dur: .05, vol: .02);
+  }
+
+  void _play(AppState app, List<ScorePoint> h, int current) {
+    if (_timer != null) {
+      setState(() {
+        _timer!.cancel();
+        _timer = null;
+      });
+      return;
+    }
+    var i = current >= h.length ? 0 : current;
+    _apply(app, h, i);
+    setState(() {
+      _timer = Timer.periodic(const Duration(milliseconds: 1300), (t) {
+        if (!mounted) return t.cancel();
+        _apply(app, h, ++i);
+        if (i >= h.length) {
+          t.cancel();
+          setState(() => _timer = null);
+        }
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppState>();
+    final h = InsightsService.scoreHistory(app);
+    if (h.isEmpty) return const SizedBox.shrink();
+    final cursor = app.timeCursor;
+    var idx = cursor == null ? h.length : h.indexWhere((p) => p.date == cursor);
+    if (idx < 0) idx = h.length;
+    final past = cursor != null;
+    final when = idx >= h.length
+        ? 'NOW · LIVE · ${app.householdSafetyScore}'
+        : '${DateFormat('d MMM yyyy').format(h[idx].date).toUpperCase()} · '
+            '${h[idx].room.toUpperCase()} · ${h[idx].score}';
+    final phone = MediaQuery.sizeOf(context).width < 600;
+    final slider = SliderTheme(
+      data: SliderTheme.of(context).copyWith(
+        trackHeight: 3,
+        overlayShape: SliderComponentShape.noOverlay,
+      ),
+      child: Slider(
+        value: idx.toDouble(),
+        min: 0,
+        max: h.length.toDouble(),
+        divisions: h.length,
+        onChanged: (v) => _apply(app, h, v.round()),
+      ),
+    );
+    final whenText = Text(when,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        textAlign: phone ? TextAlign.left : TextAlign.right,
+        style: AppFonts.label(size: 10.5, color: past ? AppColors.cyanLight : AppColors.textMuted));
+    final play = IconButton(
+      tooltip: _timer == null ? 'Play history' : 'Pause',
+      style: IconButton.styleFrom(
+        backgroundColor: AppColors.card,
+        side: const BorderSide(color: AppColors.line2),
+      ),
+      icon: Icon(_timer == null ? Icons.play_arrow_rounded : Icons.pause_rounded, size: 20),
+      onPressed: () => _play(app, h, idx),
+    );
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 250),
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: AppColors.inset,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: past ? AppColors.cyan.withValues(alpha: 0.5) : AppColors.line),
+        boxShadow: past
+            ? [BoxShadow(color: AppColors.cyan.withValues(alpha: 0.25), blurRadius: 24, spreadRadius: -10)]
+            : const [],
+      ),
+      child: phone
+          ? Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                play,
+                const SizedBox(width: 8),
+                Text('TIME REPLAY', style: AppFonts.label(size: 10)),
+                const SizedBox(width: 8),
+                Expanded(child: whenText),
+              ]),
+              const SizedBox(height: 6),
+              slider,
+            ])
+          : Row(children: [
+              play,
+              const SizedBox(width: 10),
+              const Icon(Icons.history_rounded, size: 15, color: AppColors.textMuted),
+              const SizedBox(width: 6),
+              Text('TIME REPLAY', style: AppFonts.label(size: 10)),
+              const SizedBox(width: 12),
+              Expanded(child: slider),
+              const SizedBox(width: 12),
+              SizedBox(width: 230, child: whenText),
+            ]),
+    );
+  }
+}

@@ -75,6 +75,11 @@ class WallOpening {
   /// swings into.
   final PlanPoint swing;
 
+  /// False for the extra cut a door makes in a neighbouring wall piece
+  /// that reaches into its doorway: that piece only gets the gap, so the
+  /// door leaf is drawn once, in the wall the door belongs to.
+  final bool leaf;
+
   const WallOpening({
     required this.start,
     required this.end,
@@ -82,6 +87,7 @@ class WallOpening {
     this.exterior = false,
     this.doorId,
     this.swing = (x: 0, y: 0),
+    this.leaf = true,
   });
 }
 
@@ -220,6 +226,8 @@ class FloorPlanService {
             photo: rooms[i].imageBytes));
         x += pref[i].w;
       }
+      _furnishDetected(placed, [for (final r in rooms) r.layout],
+          doorSide: placed.length == 2 ? const {0: 'right', 1: 'left'} : const {});
       final doors = computeDoors(placed);
       final front = exteriorDoorFor(placed);
       if (front != null) doors.add(front);
@@ -347,6 +355,9 @@ class FloorPlanService {
     final hallway = make(kHallway, ox, oy + px(topD), px(houseW), px(_hallDepthM));
     layRow(bottomFit, topD + _hallDepthM, bottomD);
     final all = [...placed.cast<Room>(), hallway, ...extra];
+
+    _furnishDetected(all, [for (final r in rooms) r.layout],
+        doorSide: {for (final i in bottom) i: 'top'});
 
     // ---- doors: every room onto the hallway, kitchen <-> living room,
     // and the front door at the hallway's end.
@@ -541,6 +552,9 @@ class FloorPlanService {
     }
     final all = [...placed.cast<Room>(), ...extra];
 
+    _furnishDetected(all, [for (final r in rooms) r.layout],
+        doorSide: {for (final i in bottomRest) i: 'left'});
+
     // Doors: every back room into the living room; the kitchen opens to
     // the living room; a cupboard opens into whatever room it's next to.
     final doors = <Door>[];
@@ -581,13 +595,91 @@ class FloorPlanService {
     );
   }
 
-  /// Furnishes [rooms] around their door swings; [layouts] holds the AI's
-  /// reading for the first rooms (the ones from photos).
+  /// Places the furniture the AI detected in each room's photo exactly
+  /// where it was seen -- before the doors, which then find spots that
+  /// don't clash with it. [layouts] holds the AI's reading for the first
+  /// rooms (the ones from photos). [doorSide] is the wall each room's
+  /// door will be in, by index: the photo was taken from the doorway, so
+  /// the room is turned to put the camera's wall there.
+  static void _furnishDetected(List<Room> rooms, List<RoomLayoutResult?> layouts,
+      {Map<int, String> doorSide = const {}}) {
+    for (var i = 0; i < rooms.length && i < layouts.length; i++) {
+      final layout = layouts[i];
+      if (layout == null) continue;
+      if (layout.aiDetected && layout.furniture.isNotEmpty) {
+        rooms[i]
+          ..furniture = furnishRoom(rooms[i], turnLayout(layout, doorSide[i] ?? 'bottom'))
+          ..furnitureSource = 'ai'
+          ..layoutFailure = null;
+      } else {
+        rooms[i].layoutFailure = layout.aiDetected
+            ? 'The AI found no furniture in the photo.'
+            : layout.failure;
+      }
+    }
+  }
+
+  /// The AI's reading of a photo taken from the bottom (near) wall, turned
+  /// so that the camera's wall is [cameraSide] of the room instead.
+  static RoomLayoutResult turnLayout(RoomLayoutResult l, String cameraSide) {
+    if (cameraSide == 'bottom') return l;
+    DetectedFurniture turn(DetectedFurniture f) {
+      final (x, y, by) = switch (cameraSide) {
+        'top' => (1 - f.relX, 1 - f.relY, 180),
+        'left' => (1 - f.relY, f.relX, 90),
+        _ => (f.relY, 1 - f.relX, 270),
+      };
+      return DetectedFurniture(
+        type: f.type,
+        relX: x,
+        relY: y,
+        rotation: (f.rotation + by) % 360,
+        label: f.label,
+        imageBox: f.imageBox,
+        widthM: f.widthM,
+        depthM: f.depthM,
+        heightM: f.heightM,
+        elevationM: f.elevationM,
+        againstWall: f.againstWall,
+      );
+    }
+
+    return RoomLayoutResult(
+      widthM: l.widthM,
+      depthM: l.depthM,
+      furniture: l.furniture.map(turn).toList(),
+      aiDetected: l.aiDetected,
+      failure: l.failure,
+    );
+  }
+
+  /// Re-furnishes an existing [room] from a fresh AI reading of its
+  /// photo, turned to face its door in [doors]. True if the AI's items
+  /// replaced the room's furniture; false (furniture untouched,
+  /// [Room.layoutFailure] set) if it found nothing.
+  static bool applyDetectedLayout(Room room, RoomLayoutResult layout,
+      {List<Door> doors = const []}) {
+    final door = doors
+        .where((d) => d.roomBId != null && (d.roomAId == room.roomId || d.roomBId == room.roomId))
+        .firstOrNull;
+    final side = door == null
+        ? 'bottom'
+        : door.roomAId == room.roomId
+            ? door.side
+            : oppositeSide(door.side);
+    _furnishDetected([room], [layout], doorSide: {0: side});
+    return layout.aiDetected && layout.furniture.isNotEmpty;
+  }
+
+  /// Gives every room the AI didn't furnish its standard layout, around
+  /// its door swings.
   static void _furnishAll(
       List<Room> rooms, List<RoomLayoutResult?> layouts, List<Door> doors) {
-    for (var i = 0; i < rooms.length; i++) {
-      rooms[i].furniture = furnishRoom(rooms[i], i < layouts.length ? layouts[i] : null,
-          keepClear: _doorZones(rooms[i], rooms, doors));
+    for (final room in rooms) {
+      if (room.furnitureSource == 'ai') continue;
+      room
+        ..furniture = furnishRoom(room, null, keepClear: _doorZones(room, rooms, doors))
+        ..furnitureSource = 'template';
     }
   }
 
@@ -869,7 +961,8 @@ class FloorPlanService {
       'top' => Rectangle(along - half, room.y, half * 2, depth),
       _ => Rectangle(along - half, room.y + room.height - depth, half * 2, depth),
     };
-    return !room.furniture.any((f) => furnitureRect(room, f).intersects(zone));
+    return !room.furniture.any(
+        (f) => furnitureElevationM(f) < 1.9 && furnitureRect(room, f).intersects(zone));
   }
 
   /// Candidate door centres along [lo]..[hi], nearest [preferred] first.
@@ -1090,23 +1183,56 @@ class FloorPlanService {
       final width = exterior ? kExteriorDoorPx : kInteriorDoorPx;
       final along = d.vertical ? p.y : p.x;
       final edge = d.vertical ? p.x : p.y;
-      final seg = walls.where((w) =>
-          w.vertical == d.vertical &&
-          (w.edge - edge).abs() < 3 &&
-          along >= w.from - 1 &&
-          along <= w.to + 1);
-      if (seg.isEmpty) continue;
-      final s = seg.first;
-      final lo = max(s.from, along - width / 2);
-      final hi = min(s.to, along + width / 2);
-      s.openings.add(WallOpening(
-        start: lo,
-        end: hi,
-        isDoor: true,
-        exterior: exterior,
-        doorId: d.doorId,
-        swing: inwardNormal(d.side),
-      ));
+      // Cut the doorway out of EVERY wall piece on this line that reaches
+      // into it, not just the first: at a corner the neighbouring room's
+      // wall is extended to meet this one, and a door near that corner
+      // was left with a piece of that wall standing in the doorway.
+      final dLo = along - width / 2, dHi = along + width / 2;
+      final reaching = walls
+          .where((w) =>
+              w.vertical == d.vertical &&
+              (w.edge - edge).abs() < 3 &&
+              w.to > dLo + 0.5 &&
+              w.from < dHi - 0.5)
+          .toList();
+      if (reaching.isEmpty) continue;
+      // The door belongs to the piece its centre sits on (as before).
+      final home = reaching.firstWhere(
+          (w) => along >= w.from - 1 && along <= w.to + 1,
+          orElse: () => reaching.first);
+      // Rooms up to _gapTolerance apart still count as neighbours (the
+      // escape route goes through this door), so when they don't quite
+      // touch, the other room's own wall facing this one gets the same
+      // doorway too -- otherwise it stood right behind the open door.
+      final roomB = d.roomBId == null ? null : byId[d.roomBId];
+      final bEdge = roomB == null
+          ? null
+          : switch (d.side) {
+              'right' => roomB.x,
+              'left' => roomB.x + roomB.width,
+              'bottom' => roomB.y,
+              _ => roomB.y + roomB.height,
+            };
+      final through = (bEdge == null || (bEdge - edge).abs() < 3)
+          ? const <WallSegment>[]
+          : walls.where((w) =>
+              w.vertical == d.vertical &&
+              (w.edge - bEdge).abs() < 3 &&
+              w.to > dLo + 0.5 &&
+              w.from < dHi - 0.5);
+      for (final s in [...reaching, ...through]) {
+        final lo = max(s.from, dLo);
+        final hi = min(s.to, dHi);
+        s.openings.add(WallOpening(
+          start: lo,
+          end: hi,
+          isDoor: true,
+          exterior: exterior,
+          doorId: d.doorId,
+          swing: inwardNormal(d.side),
+          leaf: s == home,
+        ));
+      }
     }
   }
 
@@ -1402,54 +1528,92 @@ class FloorPlanService {
 
 /// Places furniture inside a room measured in metres -- against walls,
 /// without overlaps and outside door swings -- then converts the result
-/// into FurniturePlacements.
+/// into FurniturePlacements. Items only collide when their height ranges
+/// overlap too, so a hob on a worktop or wall cabinets above it can share
+/// floor space.
 class _Placer {
   final double w;
   final double h;
   final List<Rectangle<double>> keepClear;
-  final items = <({String type, double cx, double cy, int rot})>[];
+  final items = <_PlacedItem>[];
   static const _uuid = Uuid();
 
   /// Clearance between an item and the wall line (half an interior wall
   /// plus a hair), so items sit visibly against the wall.
   static const gap = 0.08;
 
+  /// Anything mounted this high clears door swings.
+  static const _aboveDoors = 1.9;
+
   _Placer(this.w, this.h, [this.keepClear = const []]);
 
   static int _rotFor(String wall) =>
       switch (wall) { 'right' => 90, 'bottom' => 180, 'left' => 270, _ => 0 };
 
-  ({double w, double d}) _foot(String type, int rot) {
+  /// Footprint on the plan (x extent, y extent) of an item w x d at [rot].
+  static ({double w, double d}) _foot(double w, double d, int rot) =>
+      rot % 180 == 0 ? (w: w, d: d) : (w: d, d: w);
+
+  _PlacedItem _item(String type, double cx, double cy, int rot,
+      {double? w, double? d, double? height, double? elevation, String? label,
+      List<double>? imageBox}) {
     final def = furnitureDef(type);
-    return rot % 180 == 0 ? (w: def.w, d: def.d) : (w: def.d, d: def.w);
+    return _PlacedItem(type, cx, cy, rot, w ?? def.w, d ?? def.d, height ?? def.h,
+        elevation ?? def.elevation, label, imageBox);
   }
 
-  bool _fits(String type, double cx, double cy, int rot) {
-    final f = _foot(type, rot);
-    if (cx - f.w / 2 < gap - 0.001 ||
-        cx + f.w / 2 > w - gap + 0.001 ||
-        cy - f.d / 2 < gap - 0.001 ||
-        cy + f.d / 2 > h - gap + 0.001) {
-      return false;
-    }
-    final me = Rectangle(cx - f.w / 2, cy - f.d / 2, f.w, f.d);
+  bool _inside(_PlacedItem it) {
+    final f = it.footprint;
+    return it.cx - f.w / 2 >= gap - 0.001 &&
+        it.cx + f.w / 2 <= w - gap + 0.001 &&
+        it.cy - f.d / 2 >= gap - 0.001 &&
+        it.cy + f.d / 2 <= h - gap + 0.001;
+  }
+
+  /// Appliances fitted into a run of base cabinets (under or in the
+  /// worktop) rather than standing beside it.
+  static const _builtIn = {
+    'oven', 'dishwasher', 'washer', 'dryer', 'kitchen-sink', 'stove', 'fridge', 'bin',
+  };
+
+  /// [builtIn]: [it] was seen in the photo, so a built-in appliance may
+  /// sit inside a worktop run it was seen in.
+  bool _fits(_PlacedItem it, {bool builtIn = false}) {
+    if (!_inside(it)) return false;
+    final me = it.rect;
     bool hits(Rectangle<double> o) {
       final x = me.intersection(o);
       return x != null && x.width > 0.01 && x.height > 0.01;
     }
 
-    if (keepClear.any(hits)) return false;
+    if (it.elevation < _aboveDoors && keepClear.any(hits)) return false;
     for (final o in items) {
-      final of = _foot(o.type, o.rot);
-      if (hits(Rectangle(o.cx - of.w / 2, o.cy - of.d / 2, of.w, of.d))) return false;
+      if (builtIn &&
+          ((o.type == 'kitchen-base' && _builtIn.contains(it.type)) ||
+              (it.type == 'kitchen-base' && _builtIn.contains(o.type)))) {
+        continue;
+      }
+      // Different heights (e.g. a hob on a worktop, wall cabinets above
+      // it) can share floor space.
+      final vertical = min(it.elevation + it.height, o.elevation + o.height) -
+          max(it.elevation, o.elevation);
+      if (vertical > 0.1 && hits(o.rect)) return false;
     }
     return true;
   }
 
-  /// Centre of [type] with its back against [wall], [along] metres from
+  _PlacedItem _clamped(_PlacedItem it) {
+    final f = it.footprint;
+    return it.at(
+      it.cx.clamp(gap + f.w / 2, max(gap + f.w / 2, w - gap - f.w / 2)).toDouble(),
+      it.cy.clamp(gap + f.d / 2, max(gap + f.d / 2, h - gap - f.d / 2)).toDouble(),
+    );
+  }
+
+  /// Centre of an item with its back against [wall], [along] metres from
   /// that wall's start (left end for top/bottom, top end for left/right).
-  (double, double) _onWall(String type, String wall, double along) {
-    final f = _foot(type, _rotFor(wall));
+  (double, double) _onWall(double itemW, double itemD, String wall, double along) {
+    final f = _foot(itemW, itemD, _rotFor(wall));
     return switch (wall) {
       'top' => (along, gap + f.d / 2),
       'bottom' => (along, h - gap - f.d / 2),
@@ -1463,6 +1627,7 @@ class _Placer {
   /// is used; with [anyWall], the other walls are tried after that.
   ({double cx, double cy, int rot, String wall})? wall(String type, String wall, double along,
       {bool slide = true, bool anyWall = false}) {
+    final def = furnitureDef(type);
     final walls = [wall, if (anyWall) ...['top', 'bottom', 'left', 'right'].where((x) => x != wall)];
     for (final wl in walls) {
       final rot = _rotFor(wl);
@@ -1475,9 +1640,10 @@ class _Placer {
         }
       }
       for (final a in tries) {
-        final (cx, cy) = _onWall(type, wl, a);
-        if (_fits(type, cx, cy, rot)) {
-          items.add((type: type, cx: cx, cy: cy, rot: rot));
+        final (cx, cy) = _onWall(def.w, def.d, wl, a);
+        final it = _item(type, cx, cy, rot);
+        if (_fits(it)) {
+          items.add(it);
           return (cx: cx, cy: cy, rot: rot, wall: wl);
         }
       }
@@ -1488,21 +1654,19 @@ class _Placer {
   /// Places [type] centred at ([cx], [cy]); with [search], the nearest
   /// free spot around it is used if that one is taken.
   bool free(String type, double cx, double cy, int rot, {bool search = false}) {
-    final f = _foot(type, rot);
-    double clampX(double x) => x.clamp(gap + f.w / 2, max(gap + f.w / 2, w - gap - f.w / 2)).toDouble();
-    double clampY(double y) => y.clamp(gap + f.d / 2, max(gap + f.d / 2, h - gap - f.d / 2)).toDouble();
-    final tries = <(double, double)>[(clampX(cx), clampY(cy))];
+    final base = _clamped(_item(type, cx, cy, rot));
+    final tries = <_PlacedItem>[base];
     if (search) {
       for (var r = 0.15; r <= 1.5; r += 0.15) {
         for (var k = 0; k < 8; k++) {
           final a = k * pi / 4;
-          tries.add((clampX(cx + cos(a) * r), clampY(cy + sin(a) * r)));
+          tries.add(_clamped(base.at(cx + cos(a) * r, cy + sin(a) * r)));
         }
       }
     }
-    for (final (x, y) in tries) {
-      if (_fits(type, x, y, rot)) {
-        items.add((type: type, cx: x, cy: y, rot: rot));
+    for (final it in tries) {
+      if (_fits(it)) {
+        items.add(it);
         return true;
       }
     }
@@ -1530,25 +1694,62 @@ class _Placer {
     return walls.reduce((a, b) => free(b) > free(a) + 0.01 ? b : a);
   }
 
-  /// An item the AI located in the photo: kept where it was seen, but
-  /// snapped flush to the wall its back faces when it's close to it.
+  /// An item the AI located in the photo, at its real size: kept where it
+  /// was seen (flush with its wall when it's against one). If that spot
+  /// is taken it slides along its wall -- or, standing free, moves a
+  /// little -- to the nearest free spot; it is never left out.
   void detected(DetectedFurniture d) {
     final rot = d.rotation % 360;
-    final f = _foot(d.type, rot);
+    final def = furnitureDef(d.type);
+    final iw = min(d.widthM ?? def.w, (rot % 180 == 0 ? w : h) - 2 * gap);
+    final idp = min(d.depthM ?? def.d, (rot % 180 == 0 ? h : w) - 2 * gap);
     var cx = d.relX * w;
     var cy = d.relY * h;
-    const snap = 0.6;
-    switch (rot) {
-      case 0:
-        if (cy - f.d / 2 < snap) cy = gap + f.d / 2;
-      case 90:
-        if (w - (cx + f.w / 2) < snap) cx = w - gap - f.w / 2;
-      case 180:
-        if (h - (cy + f.d / 2) < snap) cy = h - gap - f.d / 2;
-      case 270:
-        if (cx - f.w / 2 < snap) cx = gap + f.w / 2;
+    final f = _foot(iw, idp, rot);
+    // Flush with the wall its back is against.
+    final wallName = switch (rot) { 90 => 'right', 180 => 'bottom', 270 => 'left', _ => 'top' };
+    final nearWall = switch (wallName) {
+      'top' => cy - f.d / 2 < 0.6,
+      'bottom' => h - (cy + f.d / 2) < 0.6,
+      'left' => cx - f.w / 2 < 0.6,
+      _ => w - (cx + f.w / 2) < 0.6,
+    };
+    final onWall = d.againstWall || nearWall;
+    if (onWall) {
+      switch (wallName) {
+        case 'top':
+          cy = gap + f.d / 2;
+        case 'bottom':
+          cy = h - gap - f.d / 2;
+        case 'left':
+          cx = gap + f.w / 2;
+        default:
+          cx = w - gap - f.w / 2;
+      }
     }
-    free(d.type, cx, cy, rot, search: true);
+    final base = _clamped(_item(d.type, cx, cy, rot,
+        w: iw,
+        d: idp,
+        height: d.heightM,
+        elevation: d.elevationM,
+        label: d.label,
+        imageBox: d.imageBox));
+    final tries = <_PlacedItem>[base];
+    // Along its wall first (anywhere on it), then a little out from it.
+    for (var r = 0.1; r <= max(w, h); r += 0.1) {
+      if (onWall) {
+        final alongX = wallName == 'top' || wallName == 'bottom';
+        tries
+          ..add(_clamped(alongX ? base.at(base.cx - r, base.cy) : base.at(base.cx, base.cy - r)))
+          ..add(_clamped(alongX ? base.at(base.cx + r, base.cy) : base.at(base.cx, base.cy + r)));
+      } else {
+        for (var k = 0; k < 8; k++) {
+          final a = k * pi / 4;
+          tries.add(_clamped(base.at(base.cx + cos(a) * r, base.cy + sin(a) * r)));
+        }
+      }
+    }
+    items.add(tries.firstWhere((t) => _fits(t, builtIn: true), orElse: () => base));
   }
 
   List<FurniturePlacement> build() => items
@@ -1558,6 +1759,34 @@ class _Placer {
             relX: i.cx / w,
             relY: i.cy / h,
             rotation: i.rot,
+            widthM: i.imageBox == null ? null : i.w,
+            depthM: i.imageBox == null ? null : i.d,
+            heightM: i.imageBox == null ? null : i.height,
+            elevationM: i.imageBox == null ? null : i.elevation,
+            label: i.label,
+            imageBox: i.imageBox,
           ))
       .toList();
+}
+
+class _PlacedItem {
+  final String type;
+  final double cx, cy;
+  final int rot;
+  final double w, d, height, elevation;
+  final String? label;
+  final List<double>? imageBox;
+
+  const _PlacedItem(this.type, this.cx, this.cy, this.rot, this.w, this.d, this.height,
+      this.elevation, this.label, this.imageBox);
+
+  ({double w, double d}) get footprint => _Placer._foot(w, d, rot);
+
+  Rectangle<double> get rect {
+    final f = footprint;
+    return Rectangle(cx - f.w / 2, cy - f.d / 2, f.w, f.d);
+  }
+
+  _PlacedItem at(double x, double y) =>
+      _PlacedItem(type, x, y, rot, w, d, height, elevation, label, imageBox);
 }

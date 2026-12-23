@@ -10,6 +10,7 @@ import '../../models/models.dart';
 import '../../providers/app_state.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common_widgets.dart';
+import '../../widgets/responsive.dart';
 
 class AppliancePassportScreen extends StatefulWidget {
   const AppliancePassportScreen({super.key});
@@ -59,8 +60,7 @@ class _AppliancePassportScreenState extends State<AppliancePassportScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text('Appliance Passport',
-                        style: TextStyle(
-                            fontSize: 18, fontWeight: FontWeight.bold)),
+                        style: TextStyle(fontFamily: AppFonts.display, fontSize: 21, fontWeight: FontWeight.w600)),
                     Text(
                       'Register appliances, track estimated lifecycle status and '
                       'manage maintenance reminders.',
@@ -69,6 +69,7 @@ class _AppliancePassportScreenState extends State<AppliancePassportScreen> {
                   ],
                 ),
               ),
+              if (appState.canEditHousehold)
               FilledButton.icon(
                 onPressed: () => context.go('/appliances/add'),
                 icon: const Icon(Icons.add_rounded, size: 18),
@@ -116,21 +117,13 @@ class _AppliancePassportScreenState extends State<AppliancePassportScreen> {
               ),
             )
           else
-            LayoutBuilder(builder: (context, c) {
-              final cols = (c.maxWidth / 340).floor().clamp(1, 4);
-              return GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filtered.length,
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: cols,
-                  mainAxisSpacing: 14,
-                  crossAxisSpacing: 14,
-                  mainAxisExtent: 220,
-                ),
-                itemBuilder: (context, i) => _ApplianceCard(appliance: filtered[i]),
-              );
-            }),
+            // Cards size to their content (a fixed-height grid clipped
+            // them on phones).
+            ResponsiveCardRows(
+              minItemWidth: 300,
+              gap: 14,
+              children: [for (final a in filtered) _ApplianceCard(appliance: a)],
+            ),
         ],
       ),
     );
@@ -154,14 +147,10 @@ class _ApplianceCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: AppColors.gold.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(Icons.kitchen_rounded, color: AppColors.navy),
-              ),
+              IconTile(
+                  icon: Icons.kitchen_rounded,
+                  color: AppColors.forSeverityLabel(appliance.riskLevel),
+                  size: 40),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -178,6 +167,7 @@ class _ApplianceCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (appState.canEditHousehold)
               IconButton(
                 onPressed: () =>
                     context.go('/appliances/edit/${appliance.applianceId}'),
@@ -191,32 +181,29 @@ class _ApplianceCard extends StatelessWidget {
           ),
           const SizedBox(height: 14),
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text('Lifecycle status',
-                  style: TextStyle(fontSize: 11.5, color: AppColors.textMuted)),
+              const Expanded(
+                child: Text('Lifecycle status',
+                    style: TextStyle(fontSize: 11.5, color: AppColors.textMuted)),
+              ),
               SeverityChip(severity: appliance.riskLevel),
             ],
           ),
           const SizedBox(height: 6),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(20),
-            child: LinearProgressIndicator(
-              value: appliance.lifecycleRemainingFraction,
-              minHeight: 7,
-              backgroundColor: Colors.black.withValues(alpha: 0.06),
-              color: AppColors.forSeverityLabel(appliance.riskLevel),
-            ),
+          _LifecycleBar(
+            value: appliance.lifecycleRemainingFraction,
+            color: AppColors.forSeverityLabel(appliance.riskLevel),
           ),
-          const SizedBox(height: 2),
+          const SizedBox(height: 4),
           Text('$remaining% estimated remaining lifespan',
               style: const TextStyle(fontSize: 11, color: AppColors.textMuted)),
           const SizedBox(height: 12),
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text('Maintenance reminder',
-                  style: TextStyle(fontSize: 11.5, color: AppColors.textMuted)),
+              const Expanded(
+                child: Text('Maintenance reminder',
+                    style: TextStyle(fontSize: 11.5, color: AppColors.textMuted)),
+              ),
               Text(
                 reminder == null
                     ? 'Not set'
@@ -230,6 +217,7 @@ class _ApplianceCard extends StatelessWidget {
           // for non-flex children), so any Expanded/Spacer in here
           // throws "RenderFlex... incoming height constraints are
           // unbounded" the moment real content reaches this point.
+          if (appState.canEditHousehold) ...[
           const SizedBox(height: 16),
           Row(
             children: [
@@ -255,6 +243,7 @@ class _ApplianceCard extends StatelessWidget {
               ),
             ],
           ),
+          ],
         ],
       ),
     );
@@ -266,7 +255,6 @@ class _ApplianceCard extends StatelessWidget {
         DateTime.now().add(const Duration(days: 180));
     showModalBottomSheet(
       context: context,
-      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
@@ -337,6 +325,42 @@ class _ApplianceCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Lifecycle remaining as 20 segments, lit in the risk colour.
+class _LifecycleBar extends StatelessWidget {
+  final double value;
+  final Color color;
+  const _LifecycleBar({required this.value, required this.color});
+
+  @override
+  Widget build(BuildContext context) {
+    const n = 20;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: value.clamp(0.0, 1.0)),
+      duration: const Duration(milliseconds: 900),
+      curve: Curves.easeOutCubic,
+      builder: (context, v, _) {
+        final lit = (v * n).round();
+        return Row(
+          children: [
+            for (var i = 0; i < n; i++) ...[
+              if (i > 0) const SizedBox(width: 3),
+              Expanded(
+                child: Container(
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: i < lit ? color : Colors.white.withValues(alpha: 0.07),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 }

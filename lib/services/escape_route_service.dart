@@ -57,22 +57,31 @@ class EscapeRouteService {
       if (!adj[b]!.contains(a)) adj[b]!.add(a);
     }
 
-    for (final d in doors) {
-      if (d.roomBId != null && adj.containsKey(d.roomAId) && adj.containsKey(d.roomBId)) {
+    // Interior doors that join two rooms on this plan.
+    final interiorDoors = doors.where((d) =>
+        d.roomBId != null &&
+        adj.containsKey(d.roomAId) &&
+        adj.containsKey(d.roomBId));
+
+    if (interiorDoors.isNotEmpty) {
+      // The plan has doors, so walking is only possible through a door --
+      // never through a wall. Rooms with no connecting door are left
+      // unconnected on purpose; such a room simply has no escape route until
+      // a door is added, which is physically correct and prompts the user to
+      // place the missing door.
+      for (final d in interiorDoors) {
         link(d.roomAId, d.roomBId!);
       }
+      return adj;
     }
+
+    // No doors on the plan yet: fall back to the geometric shared-wall test so
+    // the feature still works, and guarantee a connected graph.
     for (var i = 0; i < rooms.length; i++) {
       for (var j = i + 1; j < rooms.length; j++) {
-        final a = rooms[i];
-        final b = rooms[j];
-        final usesDoors = adj[a.roomId]!.isNotEmpty && adj[b.roomId]!.isNotEmpty;
-        if (!usesDoors && _adjacent(a, b)) link(a.roomId, b.roomId);
+        if (_adjacent(rooms[i], rooms[j])) link(rooms[i].roomId, rooms[j].roomId);
       }
     }
-    // Guarantee a connected graph: any still-isolated room is linked to
-    // its nearest neighbour by centre distance (approximating a hallway
-    // connection the AI inferred but which wasn't geometrically close).
     for (final r in rooms) {
       if (adj[r.roomId]!.isEmpty && rooms.length > 1) {
         Room? nearest;
@@ -86,10 +95,7 @@ class EscapeRouteService {
             nearest = other;
           }
         }
-        if (nearest != null) {
-          adj[r.roomId]!.add(nearest.roomId);
-          adj[nearest.roomId]!.add(r.roomId);
-        }
+        if (nearest != null) link(r.roomId, nearest.roomId);
       }
     }
     return adj;
@@ -115,15 +121,40 @@ class EscapeRouteService {
   static const double kCanvasW = kCanvasWidth;
   static const double kCanvasH = kCanvasHeight;
 
+  /// The door-aware room-adjacency graph (which rooms you can walk
+  /// between). Exposed for the Fire Drill simulation, which propagates
+  /// fire/smoke along the same edges the escape route walks.
+  static Map<String, List<String>> adjacencyOf(List<Room> rooms,
+          {List<Door> doors = const []}) =>
+      _buildAdjacency(rooms, doors);
+
   /// Returns, for every room, the ordered path of room ids leading to
   /// the exit room (BFS shortest path over the adjacency graph).
+  ///
+  /// [blocked] rooms (e.g. ones filled with fire/smoke in the Fire Drill
+  /// simulation) are removed from the graph entirely, so every returned
+  /// route bends *around* them -- this is what makes the escape route
+  /// re-plan itself live as a fire spreads. A room that is itself blocked,
+  /// or that can no longer reach the exit once the blocked rooms are
+  /// removed, gets no route (it is cut off).
   static Map<String, List<String>> allRoutesToExit(
     List<Room> rooms,
     String exitRoomId, {
     List<Door> doors = const [],
+    Set<String> blocked = const {},
   }) {
     if (rooms.isEmpty) return {};
+    // The way out is itself on fire -- nobody has a safe route.
+    if (blocked.contains(exitRoomId)) return {};
     final adj = _buildAdjacency(rooms, doors);
+    if (blocked.isNotEmpty) {
+      for (final id in blocked) {
+        adj.remove(id);
+      }
+      for (final list in adj.values) {
+        list.removeWhere(blocked.contains);
+      }
+    }
     final routes = <String, List<String>>{};
     // BFS from the exit outward, recording parents, then reverse.
     final parent = <String, String?>{exitRoomId: null};
@@ -138,11 +169,12 @@ class EscapeRouteService {
       }
     }
     for (final r in rooms) {
+      if (blocked.contains(r.roomId)) continue; // on fire: no safe route
       if (r.roomId == exitRoomId) {
         routes[r.roomId] = [exitRoomId];
         continue;
       }
-      if (!parent.containsKey(r.roomId)) continue; // disconnected (rare)
+      if (!parent.containsKey(r.roomId)) continue; // cut off / disconnected
       final path = <String>[r.roomId];
       String? cur = r.roomId;
       while (parent[cur] != null) {

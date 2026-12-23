@@ -1,11 +1,11 @@
 {
-    "name": "HomeGuard AI",
-    "short_name": "HomeGuard AI",
+    "name": "Home Safety Inspection System",
+    "short_name": "Home Safety",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
     "theme_color": "#0175C2",
-    "description": "HomeGuard AI: An AI-Powered Preventive Home Safety Inspection System",
+    "description": "Home Safety Inspection System: An AI-Powered Preventive Home Safety Application",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

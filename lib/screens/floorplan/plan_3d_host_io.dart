@@ -6,6 +6,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -36,7 +38,7 @@ class _Plan3DHostState extends State<Plan3DHost> {
   Future<void> _init() async {
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setBackgroundColor(const Color(0xFFF3F1EC))
+      ..setBackgroundColor(const Color(0xFF121519))
       ..setNavigationDelegate(NavigationDelegate(onPageFinished: (_) {
         _loaded = true;
         _send();
@@ -81,7 +83,7 @@ class _Plan3DHostState extends State<Plan3DHost> {
           padding: EdgeInsets.all(24),
           child: Text(
             'The 3D view runs in the web and mobile apps. On desktop, open '
-            'HomeGuard AI in Chrome (flutter run -d chrome) to see it.',
+            'Home Safety Inspection System in Chrome (flutter run -d chrome) to see it.',
             textAlign: TextAlign.center,
           ),
         ),
@@ -89,6 +91,14 @@ class _Plan3DHostState extends State<Plan3DHost> {
     }
     final c = _controller;
     if (c == null) return const Center(child: CircularProgressIndicator());
-    return WebViewWidget(controller: c);
+    // Let the WebView claim touch drags/pinches so Three.js OrbitControls can
+    // rotate, pan and zoom; without this the surrounding scroll view steals
+    // the gestures and the 3D view can't be moved on mobile.
+    return WebViewWidget(
+      controller: c,
+      gestureRecognizers: {
+        Factory<OneSequenceGestureRecognizer>(() => EagerGestureRecognizer()),
+      },
+    );
   }
 }

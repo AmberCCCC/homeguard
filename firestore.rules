@@ -1,6 +1,6 @@
 rules_version = '2';
 
-// Firestore security rules for HomeGuard AI, matching the Security NFR
+// Firestore security rules for Home Safety Inspection System, matching the Security NFR
 // in Section 3.4.2 ("account access requires a valid registered email
 // and password") and the Family Group sharing model in Section 1.3
 // (Scope) / Use Case 4.3.15: every account permanently owns its own
@@ -30,42 +30,84 @@ service cloud.firestore {
       return hid == request.auth.uid || hasHouseholdAccess(hid);
     }
 
+    // The owner always edits their own household; a member only when the
+    // owner has given them edit rights (canEdit on their householdAccess
+    // doc). Every other member can view only.
+    function canEditHousehold(hid) {
+      return hid == request.auth.uid || (
+        hasHouseholdAccess(hid) &&
+        get(/databases/$(database)/documents/householdAccess/$(hid + '_' + request.auth.uid)).data.get('canEdit', false) == true
+      );
+    }
+
+    // Invitations go by email, so only a VERIFIED email counts: otherwise
+    // anyone could register with someone else's address and take their
+    // invitation.
+    function isInvitee(member) {
+      return request.auth.token.email != null &&
+          request.auth.token.email_verified == true &&
+          member.invitedEmail == request.auth.token.email.lower();
+    }
+
     function ownerOfGroup(groupId) {
       return get(/databases/$(database)/documents/familyGroups/$(groupId)).data.ownerId;
     }
 
     // -------------------- users --------------------
-    // Readable by any signed-in user (needed so a Homeowner can look a
-    // Family Member up by email when sending an invite, per Use Case
-    // 4.3.15). A profile can only ever be edited by its own owner --
-    // householdId is fixed to the owner's own uid for life, so (unlike
-    // the previous version of these rules) no other account ever needs
-    // to write it.
+    // A profile (name + email) is readable only by its owner and by the
+    // people that account shares a household with: members of a
+    // household may read its owner's profile, and an owner may read the
+    // profiles of the members who joined. Nobody else can look anyone up.
     match /users/{userId} {
-      allow read: if signedIn();
+      allow read: if signedIn() && (
+        request.auth.uid == userId ||
+        hasHouseholdAccess(userId) ||
+        exists(/databases/$(database)/documents/householdAccess/$(request.auth.uid + '_' + userId))
+      );
       allow create: if signedIn() && request.auth.uid == userId;
       allow update: if signedIn() && request.auth.uid == userId;
-      allow delete: if false;
+      // Only by its owner, when they delete their account.
+      allow delete: if signedIn() && request.auth.uid == userId;
     }
 
     // -------------------- family group --------------------
     match /familyGroups/{groupId} {
-      allow read: if signedIn();
+      // Fetching one group by its (random) id is allowed, so an invited
+      // person can see who invited them; listing groups is limited to the
+      // households you own or have joined.
+      allow get: if signedIn();
+      allow list: if signedIn() && canViewHousehold(resource.data.ownerId);
       allow create: if signedIn() && request.auth.uid == request.resource.data.ownerId;
       allow update, delete: if signedIn() && request.auth.uid == resource.data.ownerId;
     }
 
     match /familyGroupMembers/{memberId} {
-      allow read: if signedIn();
+      // The roster is visible to the household's owner and members; an
+      // invitation also to the person invited.
+      allow read: if signedIn() && (
+        canViewHousehold(ownerOfGroup(resource.data.groupId)) ||
+        isInvitee(resource.data) ||
+        resource.data.userId == request.auth.uid
+      );
       allow create: if signedIn() &&
           request.auth.uid == ownerOfGroup(request.resource.data.groupId);
-      // The group owner manages membership; the invited user may also
-      // update the document once (setting their own userId) to accept.
+      // The group owner manages membership. The invited person (matched
+      // by the email they signed in with) may accept -- setting their own
+      // userId -- or decline (delete) their own invitation. Nobody joins
+      // without accepting.
       allow update: if signedIn() && (
         request.auth.uid == ownerOfGroup(resource.data.groupId) ||
-        request.auth.uid == request.resource.data.userId
+        (isInvitee(resource.data) && request.resource.data.userId == request.auth.uid &&
+         request.resource.data.groupId == resource.data.groupId &&
+         request.resource.data.invitedEmail == resource.data.invitedEmail &&
+         request.resource.data.get('canEdit', false) == resource.data.get('canEdit', false))
       );
-      allow delete: if signedIn() && request.auth.uid == ownerOfGroup(resource.data.groupId);
+      // The owner removes a member; the invited person declines; a member
+      // who joined may leave on their own.
+      allow delete: if signedIn() && (
+        request.auth.uid == ownerOfGroup(resource.data.groupId) || isInvitee(resource.data) ||
+        resource.data.userId == request.auth.uid
+      );
     }
 
     // A household's owner is the only one who may grant or revoke VIEW
@@ -77,21 +119,34 @@ service cloud.firestore {
     match /householdAccess/{accessId} {
       allow read: if false;
       allow write: if signedIn() && request.auth.uid == accessId.split('_')[0];
+      // A member may give up their own access (Leave, or deleting the account).
+      allow delete: if signedIn() && request.auth.uid == accessId.split('_')[1];
+      // A member who has accepted an invitation may record their own access
+      // to that household (so it works even while the owner is offline),
+      // with exactly the permission the owner gave them -- never more.
+      // Also when rejoining, where an old access doc may still be there
+      // (a set() on an existing doc is an update).
+      allow create, update: if signedIn() &&
+          request.auth.uid == accessId.split('_')[1] &&
+          acceptedMemberOf(request.resource.data.memberId, accessId.split('_')[0]) &&
+          request.resource.data.get('canEdit', false) ==
+              get(/databases/$(database)/documents/familyGroupMembers/$(request.resource.data.memberId)).data.get('canEdit', false);
+    }
+
+    function acceptedMemberOf(memberId, hid) {
+      let m = get(/databases/$(database)/documents/familyGroupMembers/$(memberId)).data;
+      return m.userId == request.auth.uid && m.isPending == false &&
+          ownerOfGroup(m.groupId) == hid;
     }
 
     // -------------------- household-scoped collections --------------------
     // FloorPlan, Room, EscapePlan, Inspection, Hazard, SafetyScore,
     // Appliance, Reminder and Alert (Section 4.5, ERD) all carry a
-    // householdId field and share the same access rule: the household's
-    // own owner, plus anyone granted access via householdAccess, may
-    // read or write it. `collection` here is just the wildcard path
-    // segment captured by Firestore, checked against the list of
-    // household-scoped collection names below; for any other top-level
-    // collection (users, familyGroups, familyGroupMembers,
-    // householdAccess) this block simply denies and defers to their own
-    // dedicated match blocks above (Firestore grants access if ANY
-    // matching block allows the request, so this never narrows those
-    // collections' real rules).
+    // householdId field. Family members who joined a household may VIEW
+    // it; only its owner, and members the owner gave edit rights, may
+    // change it. Alerts are the exception: any member may also raise one
+    // (e.g. "Notify family" from a fire drill) and mark them read. For any other top-level collection this block
+    // simply denies and defers to its own match block above.
     function isHouseholdScopedCollection(collection) {
       return collection in [
         'floorPlans', 'rooms', 'escapePlans', 'inspections', 'hazards',
@@ -100,12 +155,23 @@ service cloud.firestore {
     }
 
     match /{collection}/{docId} {
-      allow read, update, delete: if signedIn() &&
+      allow read: if signedIn() &&
           isHouseholdScopedCollection(collection) &&
           canViewHousehold(resource.data.householdId);
       allow create: if signedIn() &&
+          isHouseholdScopedCollection(collection) && (
+            canEditHousehold(request.resource.data.householdId) ||
+            (collection == 'alerts' && hasHouseholdAccess(request.resource.data.householdId))
+          );
+      allow update: if signedIn() &&
           isHouseholdScopedCollection(collection) &&
-          canViewHousehold(request.resource.data.householdId);
+          request.resource.data.householdId == resource.data.householdId && (
+            canEditHousehold(resource.data.householdId) ||
+            (collection == 'alerts' && hasHouseholdAccess(resource.data.householdId))
+          );
+      allow delete: if signedIn() &&
+          isHouseholdScopedCollection(collection) &&
+          canEditHousehold(resource.data.householdId);
     }
   }
 }

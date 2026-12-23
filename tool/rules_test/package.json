@@ -1,0 +1,13 @@
+{
+  "name": "rules-test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "firebase emulators:exec --only firestore --project rules-test \"node test.mjs\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4",
+    "firebase": "^11",
+    "firebase-tools": "^13"
+  }
+}

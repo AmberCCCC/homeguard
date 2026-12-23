@@ -8,6 +8,7 @@
 // [ymin, xmin, ymax, xmax] on a 0-1000 scale of the image, which the
 // model is trained to produce for object localization.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -15,9 +16,14 @@ import 'package:http/http.dart' as http;
 
 import 'ai_vision_service.dart';
 import 'furniture_catalog.dart';
+import 'hazard_categories.dart';
 import 'image_header.dart';
+import 'room_layout_detection.dart';
 
 class GeminiVisionService implements AIVisionService {
+  @override
+  String get engineId => 'gemini';
+
   final String apiKey;
   final MockAIVisionService _fallback = MockAIVisionService();
   final http.Client _http;
@@ -26,7 +32,8 @@ class GeminiVisionService implements AIVisionService {
   /// Tried in order: when a model is overloaded or rate-limited (common
   /// on the free tier), the next one takes over.
   static const models = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
-  static const _busy = {429, 500, 503, 529};
+  // 504 = our own timeout (the model answered too slowly).
+  static const _busy = {429, 500, 503, 504, 529};
 
   /// Pause before retrying a busy model once (tests use zero).
   final Duration retryDelay;
@@ -38,19 +45,27 @@ class GeminiVisionService implements AIVisionService {
   String? lastFailure;
 
   /// The model that produced the last successful answer.
+  @override
   String? lastModel;
 
+  /// The models this instance tries, in order: [models] by default; the
+  /// evaluation tool passes a single model to measure it on its own.
+  final List<String> modelChain;
+
   GeminiVisionService(this.apiKey,
-      {http.Client? client, this.retryDelay = const Duration(seconds: 2)})
+      {http.Client? client,
+      this.retryDelay = const Duration(seconds: 2),
+      this.modelChain = models})
       : _http = client ?? http.Client();
 
   /// Sends [imageBytes] + [prompt]; returns Gemini's JSON answer matching
   /// [schema], or null (with [lastFailure] set) on any error.
   Future<Map<String, dynamic>?> _call(
-      String prompt, Uint8List imageBytes, Map<String, Object?> schema) async {
+      String prompt, Uint8List imageBytes, Map<String, Object?> schema,
+      ) async {
     try {
       final header = readImageHeader(imageBytes);
-      Future<http.Response> send(String model) => _http
+      Future<http.Response> post(String model) => _http
           .post(
             Uri.parse(_endpoint),
             headers: {
@@ -75,12 +90,23 @@ class GeminiVisionService implements AIVisionService {
                 'mime_type': 'application/json',
                 'schema': schema,
               },
-              // Locating hazards precisely is worth the extra thinking on
-              // the main model; fallbacks keep their defaults.
-              if (model == models.first) 'generation_config': {'thinking_level': 'high'},
+              // No deep thinking: since Dec 2026 the main model often takes
+              // over two minutes with it, so every inspection fell to a backup.
             }),
           )
-          .timeout(const Duration(seconds: 120));
+          // The main model is slow but thorough, so it gets longer.
+          .timeout(Duration(seconds: model == models.first ? 120 : 60));
+
+      // A model that doesn't answer in time is treated like a busy one, so
+      // the next model gets a turn instead of the whole request failing.
+      Future<http.Response> send(String model) async {
+        try {
+          return await post(model);
+        } on TimeoutException {
+          return http.Response(
+              jsonEncode({'error': {'message': '$model did not answer within ${model == models.first ? 120 : 60} s'}}), 504);
+        }
+      }
 
       // Each model gets one retry if busy, then the next model is tried.
       // Demand comes in waves, so if every model was busy, wait a little
@@ -91,9 +117,11 @@ class GeminiVisionService implements AIVisionService {
       for (var round = 0; round < 2; round++) {
         if (round > 0) await Future<void>.delayed(retryDelay * 3);
         allBusy = true;
-        for (final model in models) {
+        for (final model in modelChain) {
           resp = await send(model);
-          if (_busy.contains(resp.statusCode)) {
+          // Retry a busy model once; a model that timed out goes straight
+          // to the next one so the user doesn't wait twice as long.
+          if (_busy.contains(resp.statusCode) && resp.statusCode != 504) {
             await Future<void>.delayed(retryDelay);
             resp = await send(model);
           }
@@ -108,7 +136,7 @@ class GeminiVisionService implements AIVisionService {
       }
       if (resp.statusCode != 200) {
         lastFailure = allBusy
-            ? 'All Gemini models are busy right now (${busyModels.join(', ')}). '
+            ? 'All Gemini models are busy or too slow right now (${busyModels.join(', ')}). '
                 'This is temporary on Google\'s side: please try again in a '
                 'minute. (${_errorMessage(resp.body)})'
             : 'Gemini API error ${resp.statusCode}: ${_errorMessage(resp.body)}';
@@ -179,7 +207,11 @@ class GeminiVisionService implements AIVisionService {
       'hazards': {
         'type': 'array',
         'items': _object({
-          'type': {'type': 'string', 'description': 'Short hazard name'},
+          'type': {
+            'type': 'string',
+            'description': 'Plain-English hazard name for the homeowner, e.g. '
+                '"Fridge next to the oven" (not a category id)',
+          },
           'severity': {
             'type': 'string',
             'enum': ['low', 'moderate', 'high', 'critical'],
@@ -200,6 +232,10 @@ class GeminiVisionService implements AIVisionService {
           'anchor': {
             'type': 'string',
             'enum': [...kAllHazardAnchors, 'other'],
+          },
+          'category': {
+            'type': 'string',
+            'enum': kHazardCategories.keys.toList(),
           },
           'kind': {
             'type': 'string',
@@ -224,6 +260,7 @@ class GeminiVisionService implements AIVisionService {
           relY: (e['relY'] as num).toDouble().clamp(0.0, 1.0),
           anchor: kAllHazardAnchors.contains(e['anchor']) ? e['anchor'] as String : null,
           imageBox: locatedHazardBox(e['kind'], [x0, y0, x1, y1]),
+          category: normalizeHazardCategory(e['category'] as String?, e['type'] as String),
         );
       }).toList();
       lastSource = 'gemini';
@@ -278,59 +315,24 @@ read, and set "recognised" to false if the label is unreadable.''';
     required String roomType,
     required Uint8List imageBytes,
   }) async {
-    final prompt = '''
-You are mapping a room for a 2D floor plan. This photo shows a $roomType.
-1. Estimate the room's floor size in metres: widthM (left-right as seen
-   from the camera) and depthM (from the camera to the far wall).
-2. Find every major piece of furniture / fixture visible and place it on a
-   TOP-DOWN plan of the room, where the camera stands at the bottom edge
-   looking towards the top edge. relX runs left (0) to right (1); relY runs
-   from the far wall (0) to the camera (1). Give each item's CENTRE.
-   "rotation" says which wall the item's back faces: 0 = far (top) wall,
-   90 = right wall, 180 = near (bottom) wall, 270 = left wall.''';
     final result = await _call(
-      prompt,
+      roomLayoutPrompt(roomType, 'its bounding box in the photo as [ymin, xmin, ymax, xmax] normalized to 0-1000.'),
       imageBytes,
-      _object({
-        'widthM': {'type': 'number'},
-        'depthM': {'type': 'number'},
-        'furniture': {
-          'type': 'array',
-          'items': _object({
-            'type': {
-              'type': 'string',
-              'enum': kFurnitureCatalog.map((d) => d.type).toList(),
-            },
-            'relX': {'type': 'number'},
-            'relY': {'type': 'number'},
-            'rotation': {
-              'type': 'integer',
-              'enum': [0, 90, 180, 270],
-            },
-          }),
-        },
+      roomLayoutSchema(const {
+        'type': 'array',
+        'items': {'type': 'integer'},
+        'minItems': 4,
+        'maxItems': 4,
       }),
     );
-    if (result == null) {
-      return _fallback.analyseRoomLayout(roomType: roomType, imageBytes: imageBytes);
+    if (result != null) {
+      try {
+        return parseRoomLayout(result);
+      } catch (e) {
+        lastFailure = 'Unexpected room layout answer: $e';
+      }
     }
-    try {
-      double dim(Object? v) => (v as num).toDouble().clamp(1.5, 12.0);
-      return RoomLayoutResult(
-        widthM: dim(result['widthM']),
-        depthM: dim(result['depthM']),
-        furniture: (result['furniture'] as List)
-            .whereType<Map>()
-            .map((e) => DetectedFurniture(
-                  type: e['type'] as String,
-                  relX: (e['relX'] as num).toDouble().clamp(0.0, 1.0),
-                  relY: (e['relY'] as num).toDouble().clamp(0.0, 1.0),
-                  rotation: (e['rotation'] as num).toInt() % 360,
-                ))
-            .toList(),
-      );
-    } catch (_) {
-      return _fallback.analyseRoomLayout(roomType: roomType, imageBytes: imageBytes);
-    }
+    final offline = await _fallback.analyseRoomLayout(roomType: roomType, imageBytes: imageBytes);
+    return offline.withFailure(lastFailure ?? 'unknown error');
   }
 }

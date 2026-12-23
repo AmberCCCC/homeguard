@@ -104,6 +104,18 @@ class FirestoreService {
   Future<void> saveFamilyMember(FamilyGroupMember member) =>
       _familyMembers.doc(member.memberId).set(member.toJson());
 
+  /// Changes only [fields] of a member record, so a copy of the roster
+  /// that is out of date can never put back old values (for example turn
+  /// an accepted member back into a pending invitation).
+  Future<void> updateFamilyMember(String memberId, Map<String, Object?> fields) =>
+      _familyMembers.doc(memberId).update(fields);
+
+  /// One member record by id, or null.
+  Future<FamilyGroupMember?> loadFamilyMember(String memberId) async {
+    final d = await _familyMembers.doc(memberId).get();
+    return d.exists ? FamilyGroupMember.fromJson(d.data()!) : null;
+  }
+
   Future<void> deleteFamilyMember(String memberId) =>
       _familyMembers.doc(memberId).delete();
 
@@ -119,11 +131,61 @@ class FirestoreService {
   CollectionReference<Map<String, dynamic>> get _householdAccess =>
       _db.collection('householdAccess');
 
-  Future<void> grantHouseholdAccess(String householdId, String memberUserId) =>
+  /// [memberId]: the accepted familyGroupMembers doc that justifies the
+  /// grant (lets the member write it themselves -- see firestore.rules).
+  /// [canEdit]: whether the owner lets this member edit (firestore.rules).
+  Future<void> grantHouseholdAccess(String householdId, String memberUserId,
+          {String? memberId, bool canEdit = false}) =>
       _householdAccess.doc('${householdId}_$memberUserId').set({
         'householdId': householdId,
         'memberUserId': memberUserId,
+        'memberId': ?memberId,
+        'canEdit': canEdit,
       });
+
+  /// Invitations waiting for [email] to accept or decline.
+  Future<List<FamilyGroupMember>> findPendingInvites(String email) async {
+    final q = await _familyMembers
+        .where('invitedEmail', isEqualTo: email)
+        .where('isPending', isEqualTo: true)
+        .get();
+    return [for (final d in q.docs) FamilyGroupMember.fromJson(d.data())];
+  }
+
+  /// [findPendingInvites], live.
+  Stream<List<FamilyGroupMember>> watchPendingInvites(String email) => _familyMembers
+      .where('invitedEmail', isEqualTo: email)
+      .where('isPending', isEqualTo: true)
+      .snapshots()
+      .map((q) => [for (final d in q.docs) FamilyGroupMember.fromJson(d.data())]);
+
+  /// Every accepted membership of [memberUserId] in other households.
+  Future<List<FamilyGroupMember>> loadMyMemberships(String memberUserId) async {
+    final q = await _familyMembers.where('userId', isEqualTo: memberUserId).get();
+    return [for (final d in q.docs) FamilyGroupMember.fromJson(d.data())];
+  }
+
+  /// Deletes every document of household [householdId] in every
+  /// household-scoped collection (account deletion).
+  Future<void> deleteHouseholdData(String householdId) async {
+    for (final c in const [
+      'floorPlans', 'rooms', 'escapePlans', 'inspections', 'hazards',
+      'safetyScores', 'appliances', 'reminders', 'alerts',
+    ]) {
+      final q = await _db.collection(c).where('householdId', isEqualTo: householdId).get();
+      for (var i = 0; i < q.docs.length; i += 400) {
+        final batch = _db.batch();
+        for (final d in q.docs.skip(i).take(400)) {
+          batch.delete(d.reference);
+        }
+        await batch.commit();
+      }
+    }
+  }
+
+  Future<void> deleteFamilyGroup(String groupId) => _familyGroups.doc(groupId).delete();
+
+  Future<void> deleteUserProfile(String userId) => _users.doc(userId).delete();
 
   Future<void> revokeHouseholdAccess(String householdId, String memberUserId) =>
       _householdAccess.doc('${householdId}_$memberUserId').delete();
@@ -142,6 +204,23 @@ class FirestoreService {
     final groups = await Future.wait(groupIds.map(loadFamilyGroupById));
     return groups.whereType<FamilyGroup>().map((g) => g.ownerId).toList();
   }
+
+  // ---------------------------------------------------- Live sync
+  /// Every document of [householdId] in [collection], re-emitted whenever
+  /// any of them changes on any device (and right away with the current
+  /// contents). This is what keeps the phone and the computer in step.
+  Stream<List<Map<String, dynamic>>> watchHousehold(String collection, String householdId) =>
+      _db
+          .collection(collection)
+          .where('householdId', isEqualTo: householdId)
+          .snapshots()
+          .map((q) => [for (final d in q.docs) d.data()]);
+
+  /// The member roster of a Family Group, live.
+  Stream<List<Map<String, dynamic>>> watchFamilyMembers(String groupId) => _familyMembers
+      .where('groupId', isEqualTo: groupId)
+      .snapshots()
+      .map((q) => [for (final d in q.docs) d.data()]);
 
   // ---------------------------------------------------- Floor plan / rooms
   Future<List<FloorPlan>> loadFloorPlans(String householdId) async {

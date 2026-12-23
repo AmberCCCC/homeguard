@@ -18,12 +18,12 @@ class _Sym {
   final double main; // stroke widths, in mm
   final double thin;
 
-  static const ink = Color(0xFF2B2D33);
-  static const thinInk = Color(0xFF6F737B);
-  static const paper = Color(0xFFFFFFFF);
-  static const tone = Color(0xFFECEBE6);
-  static const dark = Color(0xFF474A52);
-  static const water = Color(0xFFEEF4F7);
+  static const ink = Color(0xFFC9CFD9);
+  static const thinInk = Color(0xFF8A909C);
+  static const paper = Color(0xFF20242C);
+  static const tone = Color(0xFF2A2F38);
+  static const dark = Color(0xFF9AA3B5);
+  static const water = Color(0xFF1D2C36);
 
   _Sym(this.c, this.main, this.thin);
 
@@ -154,6 +154,65 @@ void paintFurnitureSymbol(Canvas canvas, String type, double w, double d,
       _desk(s, w, d);
     case 'office-chair':
       _officeChair(s, w, d);
+    case 'dryer':
+      _washer(s, w, d);
+    case 'cabinet':
+      _dresser(s, w, d);
+    // Mounted overhead: drawn dashed, the drafting convention for things
+    // above the cut line, so the worktop or hob below stays readable.
+    case 'kitchen-upper':
+      s.rect(-w / 2, -d / 2, w, d, s: _Stroke.thin, f: _Fill.none, dash: true);
+      s.line([-w / 2, -d / 2, w / 2, d / 2], dash: true);
+    case 'cooker-hood':
+      s.rect(-w / 2, -d / 2, w, d, s: _Stroke.thin, f: _Fill.none, dash: true);
+      s.line([-w / 2, -d / 2, w / 2, d / 2], dash: true);
+      s.line([w / 2, -d / 2, -w / 2, d / 2], dash: true);
+    case 'air-conditioner':
+      s.rect(-w / 2, -d / 2, w, d, r: 20, s: _Stroke.thin, f: _Fill.none, dash: true);
+      for (var i = 1; i <= 3; i++) {
+        final y = -d / 2 + d * i / 4;
+        s.line([-w / 2 + 40, y, w / 2 - 40, y]);
+      }
+    case 'water-heater':
+      s.circle(0, 0, min(w, d) / 2, s: _Stroke.thin, f: _Fill.none);
+      s.circle(0, 0, min(w, d) * 0.3, s: _Stroke.thin, f: _Fill.none);
+    case 'oven':
+      s.rect(-w / 2, -d / 2, w, d, f: _Fill.tone);
+      s.rect(-w / 2 + 50, -d / 2 + 50, w - 100, d - 130, r: 20, s: _Stroke.thin, f: _Fill.none);
+    case 'microwave':
+      s.rect(-w / 2, -d / 2, w, d, r: 15);
+      s.rect(-w / 2 + 30, -d / 2 + 30, w * 0.62, d - 60, r: 15, s: _Stroke.thin, f: _Fill.tone);
+      s.circle(w / 2 - w * 0.14, 0, min(w, d) * 0.07, s: _Stroke.thin);
+    case 'small-appliance':
+    case 'bin':
+      s.rect(-w / 2, -d / 2, w, d, r: min(w, d) * 0.3, f: _Fill.tone);
+    case 'wall-tv':
+      s.rect(-w / 2, -d / 2, w, d, r: 10, f: _Fill.dark);
+    case 'side-table':
+      s.rect(-w / 2, -d / 2, w, d, r: 40);
+      s.circle(0, 0, min(w, d) * 0.22, s: _Stroke.thin, f: _Fill.none);
+    case 'rug':
+      s.rect(-w / 2, -d / 2, w, d, s: _Stroke.thin, f: _Fill.none);
+      s.rect(-w / 2 + 80, -d / 2 + 80, w - 160, d - 160, s: _Stroke.thin, f: _Fill.none, dash: true);
+    case 'lamp':
+      s.circle(0, 0, min(w, d) / 2, s: _Stroke.thin);
+      s.circle(0, 0, min(w, d) * 0.12, s: _Stroke.main, f: _Fill.dark);
+    case 'fan':
+      s.circle(0, 0, min(w, d) / 2, s: _Stroke.thin, f: _Fill.none);
+      for (var i = 0; i < 3; i++) {
+        final a = i * 2 * pi / 3;
+        s.ellipse(cos(a) * min(w, d) * 0.24, sin(a) * min(w, d) * 0.24, min(w, d) * 0.2,
+            min(w, d) * 0.09,
+            s: _Stroke.thin);
+      }
+      s.circle(0, 0, min(w, d) * 0.08, f: _Fill.dark);
+    case 'heater':
+      s.rect(-w / 2, -d / 2, w, d, r: 15);
+      for (var x = -w / 2 + 60; x < w / 2 - 30; x += 70) {
+        s.line([x, -d / 2 + 30, x, d / 2 - 30]);
+      }
+    case 'power-strip':
+      s.rect(-w / 2, -d / 2, w, d, r: 10, f: _Fill.dark);
     default:
       s.rect(-w / 2, -d / 2, w, d, r: 10);
       s.line([-w / 2, -d / 2, w / 2, d / 2]);

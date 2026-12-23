@@ -12,8 +12,12 @@ import 'package:provider/provider.dart';
 import '../../providers/app_state.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/common_widgets.dart';
+import '../../widgets/scan_overlay.dart';
+import '../../services/sfx/sfx.dart';
 import '../../widgets/image_picker_box.dart';
-import '../inspector/ai_safety_inspector_screen.dart' show roomTypes;
+import '../../widgets/view_only_note.dart';
+import '../inspector/ai_safety_inspector_screen.dart'
+    show roomTypes, OtherablePicker;
 
 const applianceCategories = [
   'Refrigerator',
@@ -66,11 +70,10 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
     if (existing == null) return;
     _brandCtrl.text = existing.brand;
     _modelCtrl.text = existing.model;
-    _category = applianceCategories.contains(existing.category)
-        ? existing.category
-        : applianceCategories.last;
-    _roomLabel =
-        roomTypes.contains(existing.roomLabel) ? existing.roomLabel : roomTypes.first;
+    // Keep the raw stored values; OtherablePicker shows an unknown value as a
+    // custom "Other" entry so custom categories / room names are preserved.
+    _category = existing.category;
+    _roomLabel = existing.roomLabel;
     _purchaseDate = existing.purchaseDate;
     _lifespanYears = existing.estimatedLifespanYears;
     if (existing.nameplateImageBase64 != null &&
@@ -89,8 +92,10 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
       _nameplateBytes = bytes;
       _scanning = true;
     });
+    Sfx.scan();
     final result = await context.read<AppState>().inspectNameplate(bytes);
     if (!mounted) return;
+    if (result.recognised) Sfx.ok();
     setState(() {
       _scanning = false;
       _scanAttempted = true;
@@ -105,11 +110,14 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
       }
     });
     if (!result.recognised && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text(
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
             'Nameplate details could not be clearly identified — please '
-            'enter the brand, model and purchase date manually.'),
-      ));
+            'enter the brand, model and purchase date manually.',
+          ),
+        ),
+      );
     }
   }
 
@@ -132,8 +140,12 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
       } else {
         await appState.registerAppliance(
           nameplateImageBytes: _nameplateBytes,
-          manualBrand: _brandCtrl.text.trim().isEmpty ? null : _brandCtrl.text.trim(),
-          manualModel: _modelCtrl.text.trim().isEmpty ? null : _modelCtrl.text.trim(),
+          manualBrand: _brandCtrl.text.trim().isEmpty
+              ? null
+              : _brandCtrl.text.trim(),
+          manualModel: _modelCtrl.text.trim().isEmpty
+              ? null
+              : _modelCtrl.text.trim(),
           category: _category,
           roomLabel: _roomLabel,
           purchaseDate: _purchaseDate,
@@ -147,8 +159,10 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
       setState(() => _submitting = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(
-                'Could not ${_editing ? 'save changes to' : 'register'} the appliance: $e')),
+          content: Text(
+            'Could not ${_editing ? 'save changes to' : 'register'} the appliance: $e',
+          ),
+        ),
       );
     }
   }
@@ -162,6 +176,11 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (!context.watch<AppState>().canEditHousehold) {
+      return const SingleChildScrollView(
+        child: ViewOnlyNote(action: 'add or edit appliances'),
+      );
+    }
     return SingleChildScrollView(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 640),
@@ -171,31 +190,32 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    IconButton(
-                      onPressed: () => context.go('/appliances'),
-                      icon: const Icon(Icons.arrow_back_rounded),
-                    ),
-                    Text(_editing ? 'Edit Appliance' : 'Register Appliance',
-                        style: const TextStyle(
-                            fontSize: 17, fontWeight: FontWeight.bold)),
-                  ],
+                Text(
+                  _editing ? 'Edit Appliance' : 'Register Appliance',
+                  style: const TextStyle(fontFamily: AppFonts.display, fontSize: 21, fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(height: 10),
-                const Text('APPLIANCE NAMEPLATE',
-                    style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.textMuted)),
+                const Text(
+                  'APPLIANCE NAMEPLATE',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textMuted,
+                  ),
+                ),
                 const SizedBox(height: 6),
-                ImagePickerBox(
-                  bytes: _nameplateBytes,
-                  height: 180,
-                  placeholderTitle: 'Photograph the appliance nameplate',
-                  placeholderSubtitle:
-                      'The AI Engine will try to read the brand, model and category.',
-                  onPicked: _scan,
+                Stack(
+                  children: [
+                    ImagePickerBox(
+                      bytes: _nameplateBytes,
+                      height: 180,
+                      placeholderTitle: 'Photograph the appliance nameplate',
+                      placeholderSubtitle:
+                          'The AI Engine will try to read the brand, model and category.',
+                      onPicked: _scan,
+                    ),
+                    if (_scanning) const Positioned.fill(child: ScanOverlay()),
+                  ],
                 ),
                 if (_scanning) ...[
                   const SizedBox(height: 10),
@@ -207,106 +227,105 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
                       SizedBox(width: 8),
-                      Text('Reading nameplate…',
-                          style: TextStyle(fontSize: 12, color: AppColors.textMuted)),
+                      Text(
+                        'Reading nameplate…',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textMuted,
+                        ),
+                      ),
                     ],
                   ),
                 ] else if (_scanAttempted && _recognised) ...[
                   const SizedBox(height: 10),
                   const Row(
                     children: [
-                      Icon(Icons.check_circle_rounded, color: AppColors.low, size: 16),
+                      Icon(
+                        Icons.check_circle_rounded,
+                        color: AppColors.low,
+                        size: 16,
+                      ),
                       SizedBox(width: 6),
-                      Text('Nameplate recognised — details pre-filled below.',
-                          style: TextStyle(fontSize: 12, color: AppColors.low)),
+                      Expanded(
+                        child: Text(
+                          'Nameplate recognised — details pre-filled below.',
+                          style: TextStyle(fontSize: 12, color: AppColors.low),
+                        ),
+                      ),
                     ],
                   ),
                 ],
                 const SizedBox(height: 18),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextFormField(
-                        controller: _brandCtrl,
-                        decoration: const InputDecoration(labelText: 'Brand'),
-                        validator: (v) =>
-                            (v == null || v.trim().isEmpty) ? 'Required' : null,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: TextFormField(
-                        controller: _modelCtrl,
-                        decoration: const InputDecoration(labelText: 'Model'),
-                        validator: (v) =>
-                            (v == null || v.trim().isEmpty) ? 'Required' : null,
-                      ),
-                    ),
-                  ],
+                _FieldPair(
+                  first: TextFormField(
+                    controller: _brandCtrl,
+                    decoration: const InputDecoration(labelText: 'Brand'),
+                    validator: (v) =>
+                        (v == null || v.trim().isEmpty) ? 'Required' : null,
+                  ),
+                  second: TextFormField(
+                    controller: _modelCtrl,
+                    decoration: const InputDecoration(labelText: 'Model'),
+                    validator: (v) =>
+                        (v == null || v.trim().isEmpty) ? 'Required' : null,
+                  ),
                 ),
                 const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        initialValue: _category,
-                        decoration: const InputDecoration(labelText: 'Category'),
-                        items: applianceCategories
-                            .map((c) => DropdownMenuItem(value: c, child: Text(c)))
-                            .toList(),
-                        onChanged: (v) => setState(() => _category = v ?? _category),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        initialValue: _roomLabel,
-                        decoration: const InputDecoration(labelText: 'Room'),
-                        items: roomTypes
-                            .map((r) => DropdownMenuItem(value: r, child: Text(r)))
-                            .toList(),
-                        onChanged: (v) => setState(() => _roomLabel = v ?? _roomLabel),
-                      ),
-                    ),
-                  ],
+                _FieldPair(
+                  first: OtherablePicker(
+                    initial: _category,
+                    options: applianceCategories,
+                    dropdownLabel: 'Category',
+                    fieldLabel: 'Category name',
+                    fieldHint: 'e.g. Air Fryer, Water Heater',
+                    onChanged: (v) => setState(() => _category = v),
+                  ),
+                  second: OtherablePicker(
+                    initial: _roomLabel,
+                    dropdownLabel: 'Room',
+                    onChanged: (v) => setState(() => _roomLabel = v),
+                  ),
                 ),
                 const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(
-                      child: InkWell(
-                        onTap: () async {
-                          final picked = await showDatePicker(
-                            context: context,
-                            initialDate: _purchaseDate,
-                            firstDate: DateTime(2000),
-                            lastDate: DateTime.now(),
-                          );
-                          if (picked != null) {
-                            setState(() => _purchaseDate = picked);
-                          }
-                        },
-                        child: InputDecorator(
-                          decoration: const InputDecoration(labelText: 'Purchase date'),
-                          child: Text(DateFormat('d MMM yyyy').format(_purchaseDate)),
-                        ),
+                _FieldPair(
+                  first: InkWell(
+                    onTap: () async {
+                      final picked = await showDatePicker(
+                        context: context,
+                        initialDate: _purchaseDate,
+                        firstDate: DateTime(2000),
+                        lastDate: DateTime.now(),
+                      );
+                      if (picked != null) {
+                        setState(() => _purchaseDate = picked);
+                      }
+                    },
+                    child: InputDecorator(
+                      decoration: const InputDecoration(
+                        labelText: 'Purchase date',
+                      ),
+                      child: Text(
+                        DateFormat('d MMM yyyy').format(_purchaseDate),
                       ),
                     ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: DropdownButtonFormField<int>(
-                        initialValue: _lifespanYears,
-                        decoration:
-                            const InputDecoration(labelText: 'Est. lifespan (years)'),
-                        items: [3, 5, 8, 10, 12, 15]
-                            .map((y) =>
-                                DropdownMenuItem(value: y, child: Text('$y years')))
-                            .toList(),
-                        onChanged: (v) =>
-                            setState(() => _lifespanYears = v ?? _lifespanYears),
-                      ),
+                  ),
+                  second: DropdownButtonFormField<int>(
+                    isExpanded: true,
+                    initialValue: _lifespanYears,
+                    decoration: const InputDecoration(
+                      labelText: 'Est. lifespan (years)',
                     ),
-                  ],
+                    items: [3, 5, 8, 10, 12, 15]
+                        .map(
+                          (y) => DropdownMenuItem(
+                            value: y,
+                            child: Text('$y years'),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) =>
+                        setState(() => _lifespanYears = v ?? _lifespanYears),
+                  ),
                 ),
                 const SizedBox(height: 22),
                 SizedBox(
@@ -318,9 +337,13 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
                             height: 18,
                             width: 18,
                             child: CircularProgressIndicator(
-                                strokeWidth: 2, color: Colors.white),
+                              strokeWidth: 2,
+                              color: AppColors.sidebar,
+                            ),
                           )
-                        : Text(_editing ? 'Save Changes' : 'Register Appliance'),
+                        : Text(
+                            _editing ? 'Save Changes' : 'Register Appliance',
+                          ),
                   ),
                 ),
               ],
@@ -334,4 +357,30 @@ class _AddApplianceScreenState extends State<AddApplianceScreen> {
 
 extension _FirstOrNull<T> on Iterable<T> {
   T? get firstOrNull => isEmpty ? null : first;
+}
+
+/// Two form fields side by side, or stacked on narrow phones.
+class _FieldPair extends StatelessWidget {
+  final Widget first;
+  final Widget second;
+  const _FieldPair({required this.first, required this.second});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        if (c.maxWidth < 440) {
+          return Column(children: [first, const SizedBox(height: 14), second]);
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: first),
+            const SizedBox(width: 12),
+            Expanded(child: second),
+          ],
+        );
+      },
+    );
+  }
 }

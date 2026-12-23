@@ -60,9 +60,36 @@ class _FakeDb implements FirestoreService {
   dynamic noSuchMethod(Invocation i) => Future<void>.value();
 }
 
+// A photo with real detail (edges and varied brightness) so it passes the
+// image-quality check in the AI Safety Inspector.
 Future<Uint8List> _photo() async {
   final rec = ui.PictureRecorder();
-  Canvas(rec).drawRect(const Rect.fromLTWH(0, 0, 800, 800), Paint()..color = Colors.grey);
+  final c = Canvas(rec);
+  c.drawRect(const Rect.fromLTWH(0, 0, 800, 800), Paint()..color = Colors.white);
+  const colors = [
+    Colors.red, Colors.green, Colors.blue, Colors.orange, Colors.black, Colors.purple
+  ];
+  for (var i = 0; i < 60; i++) {
+    c.drawRect(
+        Rect.fromLTWH((i * 37 % 740).toDouble(), (i * 53 % 740).toDouble(), 48, 48),
+        Paint()..color = colors[i % colors.length]);
+  }
+  for (var i = 0; i < 24; i++) {
+    c.drawLine(Offset((i * 41 % 800).toDouble(), 0),
+        Offset((i * 29 % 800).toDouble(), 800),
+        Paint()
+          ..color = Colors.black
+          ..strokeWidth = 2);
+  }
+  final img = await rec.endRecording().toImage(800, 800);
+  return (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+}
+
+// A near-black, featureless photo: too dark / blank to analyse.
+Future<Uint8List> _blankPhoto() async {
+  final rec = ui.PictureRecorder();
+  Canvas(rec).drawRect(
+      const Rect.fromLTWH(0, 0, 800, 800), Paint()..color = const Color(0xFF050505));
   final img = await rec.endRecording().toImage(800, 800);
   return (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
 }
@@ -93,6 +120,9 @@ void main() {
       await tester.ensureVisible(find.text('Analyse Image'));
       await tester.tap(find.text('Analyse Image'));
       await tester.pump();
+      // Let the image-quality decode (real async) finish first.
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
+      await tester.pump();
       await tester.pump(const Duration(seconds: 2)); // offline engine delay
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 200)));
       await tester.pumpAndSettle();
@@ -109,4 +139,35 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('a too-dark / blank photo is rejected and asks for a retake',
+      (tester) async {
+    tester.view.physicalSize = const Size(400, 860);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final app = AppState(auth: _FakeAuth(), firestoreService: _FakeDb(), builtInAiKey: '');
+    await tester.runAsync(app.bootstrap);
+    final bad = (await tester.runAsync(_blankPhoto))!;
+
+    await tester.pumpWidget(ChangeNotifierProvider.value(
+      value: app,
+      child: const MaterialApp(
+        home: Scaffold(body: Padding(padding: EdgeInsets.all(16), child: AiSafetyInspectorScreen())),
+      ),
+    ));
+    tester.widget<ImagePickerBox>(find.byType(ImagePickerBox)).onPicked(bad);
+    await tester.pump();
+
+    await tester.ensureVisible(find.text('Analyse Image'));
+    await tester.tap(find.text('Analyse Image'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
+    await tester.pumpAndSettle();
+
+    // The retake message is shown and no inspection result is produced.
+    expect(find.text('Please retake the photo'), findsOneWidget);
+    expect(find.text('Complete'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }

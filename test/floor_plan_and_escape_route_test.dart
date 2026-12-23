@@ -12,6 +12,7 @@ import 'package:homeguard_ai/services/ai_vision_service.dart';
 import 'package:homeguard_ai/services/escape_route_service.dart';
 import 'package:homeguard_ai/services/floor_plan_service.dart';
 import 'package:homeguard_ai/services/furniture_catalog.dart';
+import 'package:homeguard_ai/services/room_layout_detection.dart';
 
 void main() {
   group('FloorPlanService.generateGridLayout', () {
@@ -143,8 +144,62 @@ void main() {
       expect(walls.where((w) => w.exterior), isNotEmpty);
       expect(walls.where((w) => !w.exterior), isNotEmpty);
       final openings = walls.expand((w) => w.openings).toList();
-      expect(openings.where((o) => o.isDoor).length, doors.length);
+      // One leaf per door (a neighbouring wall may get an extra gap-only cut).
+      expect(openings.where((o) => o.isDoor && o.leaf).length, doors.length);
+      expect(openings.where((o) => o.isDoor).map((o) => o.doorId).toSet().length, doors.length);
       expect(openings.where((o) => !o.isDoor), isNotEmpty);
+    });
+
+    test('a door between rooms that do not quite touch opens both rooms\' walls', () {
+      Room r(String id, double x, double y, double w, double h) => Room(
+          roomId: id, planId: 'p', householdId: 'h', roomType: id, x: x, y: y, width: w, height: h);
+      // Like a real plan: Living Room 4.5 m, a 0.32 m gap, then the Bedroom.
+      final rooms = [r('L', 0, 0, 225, 275), r('B', 241, 0, 150, 275)];
+      final side = FloorPlanService.facingSide(rooms[0], rooms[1])!;
+      final d = Door(doorId: 'd', roomAId: 'L', roomBId: 'B', side: side.side, t: side.t);
+      final walls = FloorPlanService.buildWalls(rooms, [d]);
+      final along = FloorPlanService.doorPosition(rooms[0], d).y;
+      for (final x in [225.0, 241.0]) {
+        final wall = walls.firstWhere((w) => w.vertical && (w.edge - x).abs() < 3 &&
+            w.from <= along && w.to >= along);
+        expect(wall.openings.any((o) => o.isDoor && o.start <= along - 15 && o.end >= along + 15), isTrue,
+            reason: 'wall at x=$x still blocks the door');
+        expect(wall.openings.where((o) => !o.isDoor).any((o) => o.start < along + 21 && o.end > along - 21), isFalse,
+            reason: 'a window was put in the doorway at x=$x');
+      }
+      expect(walls.expand((w) => w.openings).where((o) => o.isDoor && o.leaf).length, 1);
+    });
+
+    test('no wall is left standing in a doorway, even next to a corner', () {
+      Room r(String id, double x, double y, double w, double h) => Room(
+          roomId: id, planId: 'p', householdId: 'h', roomType: id, x: x, y: y, width: w, height: h);
+      final layouts = [
+        [r('A', 0, 0, 200, 150), r('B', 200, 0, 150, 150)],
+        [r('A', 0, 0, 300, 300), r('B', 300, 0, 200, 180)],
+        [r('A', 0, 0, 400, 200), r('B', 0, 200, 250, 200)],
+        [r('A', 0, 0, 300, 200), r('B', 100, 200, 300, 200)],
+      ];
+      for (final rooms in layouts) {
+        for (final side in ['left', 'right', 'top', 'bottom']) {
+          for (var k = 1; k < 20; k++) {
+            for (final toB in [true, false]) {
+              final d = Door(doorId: 'd', roomAId: 'A', roomBId: toB ? 'B' : null, side: side, t: k / 20);
+              final walls = FloorPlanService.buildWalls(rooms, [d]);
+              final p = FloorPlanService.doorPosition(rooms.first, d);
+              final along = d.vertical ? p.y : p.x;
+              final edge = d.vertical ? p.x : p.y;
+              final half = (toB ? kInteriorDoorPx : kExteriorDoorPx) / 2;
+              for (final w in walls.where((w) => w.vertical == d.vertical && (w.edge - edge).abs() < 3)) {
+                final s = max(w.from, along - half + 2), e = min(w.to, along + half - 2);
+                if (e - s < 1) continue;
+                expect(w.openings.any((o) => o.isDoor && o.start <= s + 1 && o.end >= e - 1), isTrue,
+                    reason: '$side t=${k / 20}: wall ${w.from}-${w.to} still blocks $s-$e');
+              }
+              expect(walls.expand((w) => w.openings).where((o) => o.isDoor && o.leaf).length, 1);
+            }
+          }
+        }
+      }
     });
 
     test('AI-detected furniture is kept where it was seen, snapped to its wall', () {
@@ -155,7 +210,7 @@ void main() {
           FloorPlanGeneratorInput(
             roomType: 'Bedroom',
             imageBytes: Uint8List(0),
-            layout: RoomLayoutResult(widthM: 4, depthM: 4, furniture: [
+            layout: RoomLayoutResult(widthM: 4, depthM: 4, aiDetected: true, furniture: [
               DetectedFurniture(type: 'bed-900', relX: 0.2, relY: 0.4, rotation: 270),
               DetectedFurniture(type: 'wardrobe', relX: 0.7, relY: 0.1, rotation: 0),
             ]),
@@ -163,12 +218,122 @@ void main() {
         ],
       ).single;
       expect(room.furniture.map((f) => f.icon), ['bed-900', 'wardrobe']);
+      expect(room.furnitureSource, 'ai');
       final bed = room.furniture.first;
       expect(bed.rotation, 270);
       final rect = FloorPlanService.furnitureRect(room, bed);
       expect(rect.left - room.x, lessThan(0.1 * kPxPerMeter));
       expect(bed.relY, closeTo(0.4, 0.01));
       expect(room.furniture.last.relX, closeTo(0.7, 0.01));
+    });
+  });
+
+  group('Furniture detected in room photos', () {
+    Room kitchen(List<DetectedFurniture> items) =>
+        FloorPlanService.generateGridLayout(planId: 'p', householdId: 'h', rooms: [
+          FloorPlanGeneratorInput(
+            roomType: 'Kitchen',
+            imageBytes: Uint8List(0),
+            layout: RoomLayoutResult(widthM: 3, depthM: 2.4, aiDetected: true, furniture: items),
+          ),
+        ]).single;
+
+    test('a hob on a worktop and wall cabinets above it are all kept, at real size', () {
+      final room = kitchen([
+        DetectedFurniture(type: 'kitchen-base', relX: 0.5, relY: 0.1, label: 'Worktop',
+            widthM: 2.4, depthM: 0.6, heightM: 0.9, imageBox: [0.1, 0.4, 0.9, 0.8]),
+        DetectedFurniture(type: 'stove', relX: 0.5, relY: 0.1, label: 'Gas hob',
+            widthM: 0.6, depthM: 0.5, heightM: 0.05, elevationM: 0.9,
+            imageBox: [0.4, 0.4, 0.6, 0.5]),
+        DetectedFurniture(type: 'kitchen-upper', relX: 0.5, relY: 0.06, label: 'Wall cabinets',
+            widthM: 2.4, depthM: 0.33, heightM: 0.7, elevationM: 1.5,
+            imageBox: [0.1, 0.0, 0.9, 0.3]),
+      ]);
+      expect(room.furniture.map((f) => f.icon), ['kitchen-base', 'stove', 'kitchen-upper']);
+      final base = room.furniture[0], hob = room.furniture[1];
+      expect(base.widthM, closeTo(2.4, 0.001));
+      expect(base.label, 'Worktop');
+      expect(base.detected, isTrue);
+      expect(hob.elevationM, closeTo(0.9, 0.001));
+      // The hob stays where it was seen: on the worktop, not pushed aside.
+      expect(hob.relX, closeTo(0.5, 0.01));
+      expect(hob.relY, lessThan(0.25));
+    });
+
+    test('items that overlap on the floor are moved aside, never dropped', () {
+      final room = kitchen([
+        DetectedFurniture(type: 'fridge', relX: 0.2, relY: 0.1),
+        DetectedFurniture(type: 'washer', relX: 0.2, relY: 0.1),
+      ]);
+      expect(room.furniture, hasLength(2));
+      final a = FloorPlanService.furnitureRect(room, room.furniture[0]);
+      final b = FloorPlanService.furnitureRect(room, room.furniture[1]);
+      final overlap = a.intersection(b);
+      expect(overlap == null || overlap.width < 1 || overlap.height < 1, isTrue);
+    });
+
+    test('rooms without a usable AI reading get the standard layout', () {
+      final l = FloorPlanService.generateLayout(planId: 'p', householdId: 'h', rooms: [
+        FloorPlanGeneratorInput(
+          roomType: 'Bedroom',
+          imageBytes: Uint8List(0),
+          layout: RoomLayoutResult(widthM: 3.5, depthM: 3.5, aiDetected: true, furniture: [
+            for (final y in [0.15, 0.5, 0.85])
+              DetectedFurniture(type: 'wardrobe', relX: 0.9, relY: y, rotation: 90, widthM: 1.0),
+          ]),
+        ),
+        FloorPlanGeneratorInput(
+          roomType: 'Bathroom',
+          imageBytes: Uint8List(0),
+          layout: RoomLayoutResult(widthM: 2, depthM: 2, failure: 'HTTP 503'),
+        ),
+      ]);
+      final bed = l.rooms.firstWhere((r) => r.roomType == 'Bedroom');
+      expect(bed.furniture.where((f) => f.icon == 'wardrobe'), hasLength(3));
+      expect(bed.furnitureSource, 'ai');
+      final bath = l.rooms.firstWhere((r) => r.roomType == 'Bathroom');
+      expect(bath.furnitureSource, 'template');
+      expect(bath.layoutFailure, 'HTTP 503');
+      expect(bath.furniture.map((f) => f.icon), contains('toilet'));
+    });
+
+    test('the AI answer is turned into wall-snapped plan positions', () {
+      final r = parseRoomLayout({
+        'width_m': 3.0,
+        'depth_m': 4.0,
+        'camera_x': 0.5,
+        'objects': [
+          {
+            'name': 'Fridge', 'type': 'fridge', 'box': [100, 50, 600, 250], //
+            'width_m': 0.7, 'depth_m': 0.7, 'height_m': 1.8, 'elevation_m': 0,
+            'wall': 'left', 'along': 0.25, 'distance_m': 0, 'facing': 'camera',
+          },
+          {
+            'name': 'Stool', 'type': 'chair', //
+            'box': {'x0': 450, 'y0': 500, 'x1': 550, 'y1': 800},
+            'width_m': 0.4, 'depth_m': 0.4, 'height_m': 0.6, 'elevation_m': 0,
+            'wall': 'none', 'along': 0.5, 'distance_m': 2.0, 'facing': 'camera',
+          },
+        ],
+      });
+      expect(r.aiDetected, isTrue);
+      final fridge = r.furniture[0], stool = r.furniture[1];
+      expect(fridge.rotation, 270);
+      expect(fridge.relX * 3.0, closeTo(0.35, 0.01));
+      expect(fridge.relY, closeTo(0.25, 0.01));
+      // Gemini's [ymin, xmin, ymax, xmax] becomes [x0, y0, x1, y1].
+      expect(fridge.imageBox, [0.05, 0.1, 0.25, 0.6]);
+      // Straight ahead of a camera in the middle, 2 m in.
+      expect(stool.relX, closeTo(0.5, 0.01));
+      expect(stool.relY * 4.0, closeTo(2.0, 0.01));
+      expect(stool.againstWall, isFalse);
+    });
+
+    test('worktops are drawn first and wall cabinets last', () {
+      FurniturePlacement p(String t) =>
+          FurniturePlacement(furnitureId: t, icon: t, relX: 0.5, relY: 0.5);
+      expect(furnitureDrawOrder([p('kitchen-upper'), p('stove'), p('kitchen-base')])
+          .map((f) => f.icon), ['kitchen-base', 'stove', 'kitchen-upper']);
     });
   });
 

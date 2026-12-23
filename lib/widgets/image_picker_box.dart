@@ -28,7 +28,6 @@ class ImagePickerBox extends StatelessWidget {
   Future<void> _pick(BuildContext context) async {
     final source = await showModalBottomSheet<ImageSource>(
       context: context,
-      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
@@ -82,7 +81,7 @@ class ImagePickerBox extends StatelessWidget {
           color: AppColors.offWhite,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: Colors.black.withValues(alpha: 0.1),
+            color: AppColors.line2,
             style: BorderStyle.solid,
           ),
         ),
@@ -101,36 +100,51 @@ class ImagePickerBox extends StatelessWidget {
                       label: const Text('Retake'),
                       style: FilledButton.styleFrom(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 8),
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
                       ),
                     ),
                   ),
                 ],
               )
-            : Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.add_a_photo_rounded,
-                      size: 34, color: AppColors.textMuted),
-                  const SizedBox(height: 10),
-                  Text(placeholderTitle,
-                      style: const TextStyle(fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 4),
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
-                    child: Text(
-                      placeholderSubtitle,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          fontSize: 11.5, color: AppColors.textMuted),
-                    ),
+            // Scrollable so the placeholder never overflows a short box.
+            : Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.add_a_photo_rounded,
+                        size: 34,
+                        color: AppColors.textMuted,
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        placeholderTitle,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 4),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: Text(
+                          placeholderSubtitle,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppColors.textMuted,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      FilledButton(
+                        onPressed: () => _pick(context),
+                        child: const Text('Choose Image'),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 14),
-                  FilledButton(
-                    onPressed: () => _pick(context),
-                    child: const Text('Choose Image'),
-                  ),
-                ],
+                ),
               ),
       ),
     );

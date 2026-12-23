@@ -11,6 +11,8 @@
 // object at any zoom level.
 
 import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -37,21 +39,23 @@ class PlanSelection {
   int get hashCode => Object.hash(kind, id);
 }
 
+/// Dark blueprint palette (matches the app's graphite UI).
 class PlanTheme {
-  static const background = Color(0xFFF3F1EC);
-  static const gridMinor = Color(0xFFECE8E1);
-  static const gridMajor = Color(0xFFD9D3C9);
-  static const lawn = Color(0xFFE2EFD9);
-  static const siteStroke = Color(0xFF9A948A);
-  static const ink = Color(0xFF2B2D33);
-  static const inkMuted = Color(0xFF8A8F98);
-  static const wall = Color(0xFFB4ADA3);
-  static const accent = Color(0xFFF26B1D);
-  static const accentSoft = Color(0x2EF26B1D);
-  static const glass = Color(0xFFEEF7FB);
+  static const background = Color(0xFF121519);
+  static const gridMinor = Color(0xFF181C22);
+  static const gridMajor = Color(0xFF222731);
+  static const lawn = Color(0xFF16201B);
+  static const siteStroke = Color(0xFF3E4654);
+  static const ink = Color(0xFFDCE1E9);
+  static const inkMuted = Color(0xFF8A909C);
+  static const wall = Color(0xFF59606E);
+  static const floor = Color(0xFF1B1F26);
+  static const accent = Color(0xFFD9B45A);
+  static const accentSoft = Color(0x2ED9B45A);
+  static const glass = Color(0xFF1E3340);
   // Blue: distinct from every hazard severity colour (red, orange, yellow,
   // green), the green lawn and the gold appliance markers.
-  static const route = Color(0xFF2563EB);
+  static const route = Color(0xFF5B9BF0);
 }
 
 Color severityColor(HazardSeverity s) => switch (s) {
@@ -89,6 +93,24 @@ FurniturePlacement _copyFurniture(FurniturePlacement f, {double? relX, double? r
     );
 
 /// Everything the plan draws, with any in-progress drag already applied.
+/// Draws [scene] as a PNG picture, framed around the plan with room for
+/// the dimension lines (used for the floor plan in the PDF report).
+Future<Uint8List?> renderPlanPng(PlanScene scene, {double scale = 2.5}) async {
+  final b = scene.bounds;
+  if (b == null) return null;
+  const margin = 70.0;
+  final w = b.right - b.left + 2 * margin, h = b.bottom - b.top + 2 * margin;
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder);
+  canvas.scale(scale);
+  canvas.drawRect(Rect.fromLTWH(0, 0, w, h), Paint()..color = PlanTheme.background);
+  canvas.translate(margin - b.left, margin - b.top);
+  PlanPainter(scene: scene).paint(canvas, Size(b.right + margin, b.bottom + margin));
+  final image = await recorder.endRecording().toImage((w * scale).round(), (h * scale).round());
+  final data = await image.toByteData(format: ui.ImageByteFormat.png);
+  return data?.buffer.asUint8List();
+}
+
 class PlanScene {
   final List<Room> rooms;
   final List<Door> doors;
@@ -97,6 +119,7 @@ class PlanScene {
   final List<({Appliance appliance, PlanPoint at})> appliances;
   final EscapeRouteGeometry? route;
   final String? exitRoomId;
+  final Set<String> unreachable;
 
   PlanScene({
     required this.rooms,
@@ -106,6 +129,7 @@ class PlanScene {
     required this.appliances,
     required this.route,
     required this.exitRoomId,
+    this.unreachable = const {},
   });
 
   ({double left, double top, double right, double bottom})? get bounds {
@@ -180,6 +204,7 @@ class PlanScene {
           ? null
           : FloorPlanService.routeGeometry(rooms, doors, appState.routesToExit),
       exitRoomId: appState.effectiveExitRoomId,
+      unreachable: appState.unreachableRoomIds,
     );
   }
 }
@@ -303,7 +328,7 @@ class _Plan2DViewState extends State<Plan2DView> {
       }
     }
     for (final r in _scene.rooms.reversed) {
-      for (final f in r.furniture.reversed) {
+      for (final f in furnitureDrawOrder(r.furniture).reversed) {
         final rect = FloorPlanService.furnitureRect(r, f);
         if (rect.containsPoint(Point(p.x, p.y))) {
           return PlanSelection('furniture', f.furnitureId, roomId: r.roomId);
@@ -580,7 +605,7 @@ class _ViewControls extends StatelessWidget {
           ),
         );
     return Material(
-      color: Colors.white,
+      color: AppColors.cardHi,
       elevation: 1.5,
       borderRadius: BorderRadius.circular(10),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -601,7 +626,35 @@ class PlanPainter extends CustomPainter {
   final PlanSelection? selection;
   final bool editMode;
 
-  PlanPainter({required this.scene, this.selection, this.editMode = false});
+  // ---- Fire Drill overlay (all optional; when [fireActive] is false this
+  // painter behaves exactly as the normal floor-plan painter). ----------
+  /// True while the Fire Drill simulation is driving this painter.
+  final bool fireActive;
+
+  /// roomId -> how engulfed the room is (0..1), drawn as spreading smoke
+  /// and flames.
+  final Map<String, double> fireByRoom;
+
+  /// The room the fire started in (gets a flame marker).
+  final String? ignitionRoomId;
+
+  /// Rooms that are still clear but can no longer reach the exit.
+  final Set<String> cutOffRooms;
+
+  /// The live, rerouted escape path to draw instead of [scene.route] while
+  /// the simulation runs (null = everyone is cut off, so nothing is drawn).
+  final EscapeRouteGeometry? fireRoute;
+
+  PlanPainter({
+    required this.scene,
+    this.selection,
+    this.editMode = false,
+    this.fireActive = false,
+    this.fireByRoom = const {},
+    this.ignitionRoomId,
+    this.cutOffRooms = const {},
+    this.fireRoute,
+  });
 
   static const _mmToPx = kPxPerMeter / 1000;
 
@@ -613,13 +666,92 @@ class PlanPainter extends CustomPainter {
     _site(canvas, b);
     _floors(canvas);
     _furniture(canvas);
+    // Smoke/flames sit over the floor and furniture but under the walls and
+    // labels, so the plan's structure stays readable as the fire spreads.
+    if (fireActive) _fireOverlay(canvas);
     _walls(canvas);
     _labels(canvas);
     _dimensions(canvas, b);
-    if (scene.route != null) _route(canvas, scene.route!);
+    final route = fireActive ? fireRoute : scene.route;
+    if (route != null) {
+      _route(canvas, route, color: fireActive ? AppColors.good : PlanTheme.route);
+    }
     _appliances(canvas);
-    _hazards(canvas);
+    if (fireActive) {
+      _fireMarkers(canvas);
+    } else {
+      _hazards(canvas);
+    }
     _selectionOverlay(canvas);
+  }
+
+  // ---------------------------------------------------------- fire drill
+  void _fireOverlay(Canvas canvas) {
+    for (final r in scene.rooms) {
+      final rect = Rect.fromLTWH(r.x, r.y, r.width, r.height);
+      final v = (fireByRoom[r.roomId] ?? 0).clamp(0.0, 1.0);
+      if (v > 0) {
+        // Smoke darkens first, then glows orange->red as the room becomes
+        // fully involved.
+        canvas.drawRect(
+            rect, Paint()..color = Colors.black.withValues(alpha: 0.28 * v));
+        final glow = Color.lerp(AppColors.high, AppColors.critical, v)!;
+        canvas.drawRect(
+            rect, Paint()..color = glow.withValues(alpha: 0.20 + 0.42 * v));
+        // Diagonal hatch keeps a burning room obvious even on a greyscale
+        // print-out of the plan.
+        _hatch(canvas, rect, glow.withValues(alpha: 0.5 * v));
+      } else if (cutOffRooms.contains(r.roomId)) {
+        // Still clear, but no way out: a warning zone.
+        canvas.drawRect(rect,
+            Paint()..color = AppColors.moderate.withValues(alpha: 0.16));
+      }
+    }
+  }
+
+  void _hatch(Canvas canvas, Rect rect, Color color) {
+    canvas.save();
+    canvas.clipRect(rect);
+    final p = Paint()
+      ..color = color
+      ..strokeWidth = 1.4;
+    const gap = 14.0;
+    for (double x = rect.left - rect.height; x < rect.right; x += gap) {
+      canvas.drawLine(Offset(x, rect.top), Offset(x + rect.height, rect.bottom), p);
+    }
+    canvas.restore();
+  }
+
+  void _fireMarkers(Canvas canvas) {
+    // The ignition point: a flame badge.
+    final ignition = scene.rooms.where((r) => r.roomId == ignitionRoomId).firstOrNull;
+    if (ignition != null) {
+      _iconBadge(canvas, Offset(ignition.centerX, ignition.centerY),
+          Icons.local_fire_department_rounded, AppColors.critical, 15);
+    }
+    // Trapped rooms: a bold warning badge.
+    for (final r in scene.rooms) {
+      if (!cutOffRooms.contains(r.roomId)) continue;
+      _iconBadge(canvas, Offset(r.centerX, r.centerY + 20),
+          Icons.warning_amber_rounded, AppColors.moderate, 12);
+    }
+  }
+
+  void _iconBadge(Canvas canvas, Offset c, IconData icon, Color color, double r) {
+    canvas.drawCircle(c, r + 2.5, Paint()..color = PlanTheme.background);
+    canvas.drawCircle(c, r, Paint()..color = color);
+    final tp = TextPainter(
+      text: TextSpan(
+        text: String.fromCharCode(icon.codePoint),
+        style: TextStyle(
+            fontFamily: icon.fontFamily,
+            package: icon.fontPackage,
+            fontSize: r * 1.3,
+            color: Colors.white),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, c - Offset(tp.width / 2, tp.height / 2));
   }
 
   void _grid(Canvas canvas, Size size) {
@@ -657,26 +789,52 @@ class PlanPainter extends CustomPainter {
   void _floors(Canvas canvas) {
     for (final r in scene.rooms) {
       final rect = Rect.fromLTWH(r.x, r.y, r.width, r.height);
-      canvas.drawRect(rect, Paint()..color = Colors.white);
+      canvas.drawRect(rect, Paint()..color = PlanTheme.floor);
       if (selection?.kind == 'room' && selection!.id == r.roomId) {
         canvas.drawRect(rect, Paint()..color = PlanTheme.accentSoft);
+      }
+      // A room with no door to the exit: tint it and outline it in red so the
+      // user knows to add a door.
+      if (scene.unreachable.contains(r.roomId)) {
+        canvas.drawRect(rect, Paint()..color = AppColors.critical.withValues(alpha: 0.12));
+        canvas.drawPath(
+          _dash(Path()..addRect(rect.deflate(3)), 10, 6),
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..color = AppColors.critical.withValues(alpha: 0.85)
+            ..strokeWidth = 2,
+        );
       }
     }
   }
 
   void _furniture(Canvas canvas) {
     for (final r in scene.rooms) {
-      for (final f in r.furniture) {
+      for (final f in furnitureDrawOrder(r.furniture)) {
         final def = furnitureDef(f.icon);
         final w = (f.widthM ?? def.w) * 1000;
         final d = (f.depthM ?? def.d) * 1000;
+        final cx = r.x + f.relX * r.width, cy = r.y + f.relY * r.height;
         canvas.save();
-        canvas.translate(r.x + f.relX * r.width, r.y + f.relY * r.height);
+        canvas.translate(cx, cy);
         canvas.rotate(f.rotation * pi / 180);
         canvas.scale(_mmToPx);
         paintFurnitureSymbol(canvas, def.type, w, d,
             mainStroke: 0.9 / _mmToPx, thinStroke: 0.55 / _mmToPx);
         canvas.restore();
+        // Items without a symbol of their own carry their name.
+        if (def.type == 'other' && f.label != null) {
+          final tp = TextPainter(
+            text: TextSpan(
+                text: f.label,
+                style: const TextStyle(color: PlanTheme.ink, fontSize: 7.5, height: 1.1)),
+            textDirection: TextDirection.ltr,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            ellipsis: '…',
+          )..layout(maxWidth: max(30.0, (f.rotation % 180 == 0 ? w : d) * _mmToPx));
+          tp.paint(canvas, Offset(cx - tp.width / 2, cy - tp.height / 2));
+        }
       }
     }
   }
@@ -718,7 +876,7 @@ class PlanPainter extends CustomPainter {
 
   void _door(Canvas canvas, WallSegment w, WallOpening o) {
     final gap = _rect(w, o.start, o.end);
-    canvas.drawRect(gap, Paint()..color = Colors.white);
+    canvas.drawRect(gap, Paint()..color = PlanTheme.floor);
     final selected = selection?.kind == 'door' && selection!.id == o.doorId;
     final ink = Paint()
       ..color = selected ? PlanTheme.accent : PlanTheme.ink
@@ -731,7 +889,9 @@ class PlanPainter extends CustomPainter {
       canvas.drawLine(Offset(gap.left, gap.top), Offset(gap.left, gap.bottom), ink);
       canvas.drawLine(Offset(gap.right, gap.top), Offset(gap.right, gap.bottom), ink);
     }
-    // Leaf + swing arc, hinged at the opening's start on the room edge.
+    // Leaf + swing arc, hinged at the opening's start on the room edge
+    // (only once per door: a neighbouring wall's extra cut is just a gap).
+    if (!o.leaf) return;
     final width = o.end - o.start;
     final hinge = w.vertical ? Offset(w.edge, o.start) : Offset(o.start, w.edge);
     final closed = w.vertical ? Offset(w.edge, o.end) : Offset(o.end, w.edge);
@@ -814,11 +974,28 @@ class PlanPainter extends CustomPainter {
       final pill = Rect.fromCenter(center: centre, width: pillW, height: pillH);
       canvas.drawRRect(
           RRect.fromRectAndRadius(pill.shift(const Offset(0, 1)), const Radius.circular(6)),
-          Paint()..color = Colors.black.withValues(alpha: 0.08));
+          Paint()..color = Colors.black.withValues(alpha: 0.3));
       canvas.drawRRect(RRect.fromRectAndRadius(pill, const Radius.circular(6)),
-          Paint()..color = Colors.white.withValues(alpha: 0.95));
+          Paint()..color = AppColors.cardHi.withValues(alpha: 0.95));
       tp.paint(canvas, pill.topLeft + const Offset(8, 4));
+      if (scene.unreachable.contains(r.roomId)) {
+        _warnTag(canvas, Offset(centre.dx, pill.bottom + 3), 'No escape route · add a door');
+      }
     }
+  }
+
+  void _warnTag(Canvas canvas, Offset top, String text) {
+    final tp = TextPainter(
+      text: TextSpan(
+          text: text,
+          style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w700)),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final pill = Rect.fromCenter(
+        center: Offset(top.dx, top.dy + (tp.height + 6) / 2), width: tp.width + 14, height: tp.height + 6);
+    canvas.drawRRect(RRect.fromRectAndRadius(pill, const Radius.circular(5)),
+        Paint()..color = AppColors.critical);
+    tp.paint(canvas, pill.topLeft + const Offset(7, 3));
   }
 
   void _dimensions(Canvas canvas, ({double left, double top, double right, double bottom}) b) {
@@ -873,17 +1050,17 @@ class PlanPainter extends CustomPainter {
     chain([b.top, b.bottom], false, b.left - off - 22);
   }
 
-  void _route(Canvas canvas, EscapeRouteGeometry g) {
+  void _route(Canvas canvas, EscapeRouteGeometry g, {Color color = PlanTheme.route}) {
     final paint = Paint()
-      ..color = PlanTheme.route
+      ..color = color
       ..strokeWidth = 3
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round;
-    // A white outline under the line keeps it readable where it crosses
+    // A dark outline under the line keeps it readable where it crosses
     // walls and furniture symbols.
     final halo = Paint()
-      ..color = Colors.white.withValues(alpha: 0.9)
+      ..color = PlanTheme.background.withValues(alpha: 0.9)
       ..strokeWidth = 6
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
@@ -902,7 +1079,7 @@ class PlanPainter extends CustomPainter {
     final out = g.outside;
     if (out != null) {
       final c = Offset(out.x, out.y);
-      canvas.drawCircle(c, 6, Paint()..color = PlanTheme.route);
+      canvas.drawCircle(c, 6, Paint()..color = color);
       final tp = TextPainter(
         text: const TextSpan(
             text: 'EXIT',
@@ -912,7 +1089,7 @@ class PlanPainter extends CustomPainter {
       final pill = Rect.fromCenter(
           center: c + const Offset(0, 18), width: tp.width + 12, height: tp.height + 4);
       canvas.drawRRect(
-          RRect.fromRectAndRadius(pill, const Radius.circular(4)), Paint()..color = PlanTheme.route);
+          RRect.fromRectAndRadius(pill, const Radius.circular(4)), Paint()..color = color);
       tp.paint(canvas, pill.topLeft + const Offset(6, 2));
     }
   }
@@ -936,7 +1113,7 @@ class PlanPainter extends CustomPainter {
   void _appliances(Canvas canvas) {
     for (final a in scene.appliances) {
       final c = Offset(a.at.x, a.at.y);
-      canvas.drawCircle(c, 10, Paint()..color = Colors.white);
+      canvas.drawCircle(c, 10, Paint()..color = PlanTheme.background);
       canvas.drawCircle(c, 8.5, Paint()..color = AppColors.gold);
       final icon = Icons.electrical_services_rounded;
       final tp = TextPainter(
@@ -961,7 +1138,7 @@ class PlanPainter extends CustomPainter {
       canvas.drawCircle(c, 17, Paint()..color = color.withValues(alpha: 0.18));
       final selected = selection?.kind == 'hazard' && selection!.id == h.hazard.hazardId;
       if (selected) canvas.drawCircle(c, 13.5, Paint()..color = PlanTheme.accent);
-      canvas.drawCircle(c, 11, Paint()..color = Colors.white);
+      canvas.drawCircle(c, 11, Paint()..color = PlanTheme.background);
       canvas.drawCircle(c, 9, Paint()..color = color);
       final tp = TextPainter(
         text: const TextSpan(
@@ -987,7 +1164,7 @@ class PlanPainter extends CustomPainter {
       if (editMode) {
         final h = Offset(r.x + r.width, r.y + r.height);
         canvas.drawRect(Rect.fromCenter(center: h, width: 12, height: 12),
-            Paint()..color = Colors.white);
+            Paint()..color = PlanTheme.floor);
         canvas.drawRect(Rect.fromCenter(center: h, width: 12, height: 12), stroke);
       }
     } else if (sel.kind == 'furniture') {

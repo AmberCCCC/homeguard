@@ -43,16 +43,19 @@ Map<String, Object?> scene3dJson(PlanScene s) {
   for (final r in s.rooms) {
     for (final f in r.furniture) {
       final def = furnitureDef(f.icon);
+      final h = furnitureHeightM(f), elev = furnitureElevationM(f);
       furniture.add({
         'type': def.type,
         'x': _m(r.x + f.relX * r.width),
         'z': _m(r.y + f.relY * r.height),
         'w': f.widthM ?? def.w,
         'd': f.depthM ?? def.d,
-        'h': def.h,
+        'h': h,
+        'elev': elev,
+        'label': furnitureName(f),
         'rot': f.rotation,
       });
-      furnitureRects.add((rect: FloorPlanService.furnitureRect(r, f), h: def.h));
+      furnitureRects.add((rect: FloorPlanService.furnitureRect(r, f), h: elev + h));
     }
   }
 
@@ -94,6 +97,7 @@ Map<String, Object?> scene3dJson(PlanScene s) {
                 'e': _m(o.end),
                 'door': o.isDoor,
                 'ext': o.exterior,
+                'leaf': o.leaf,
                 'sx': o.swing.x,
                 'sz': o.swing.y,
               }
