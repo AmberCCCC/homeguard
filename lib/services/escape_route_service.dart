@@ -2,18 +2,17 @@
 //
 // "The AI Engine analyses the available rooms, exits, doors, and layout"
 // then "generates a suggested escape route". This service builds a room
-// adjacency graph straight from each Room's geometry (two rooms are
-// adjacent if their boundaries are within a small margin of touching,
-// standing in for a shared door/wall) and runs a breadth-first search
-// from every room back to the household's designated exit room, which
-// is exactly how a real evacuation-route planner reasons once it has a
-// floor plan graph. If the homeowner has not explicitly marked an exit
+// graph from the plan's doors and finds, for every room, the shortest way
+// on foot to the household's exit (Dijkstra's algorithm over the walking
+// distances of walk_graph.dart, which go from doorway to doorway and round
+// the furniture). If the homeowner has not explicitly marked an exit
 // room, the room closest to the canvas edge is chosen automatically.
 
 import 'dart:math';
 
 import '../models/models.dart';
 import 'floor_plan_service.dart';
+import 'walk_graph.dart';
 
 class EscapeRouteService {
   // Two rooms count as adjacent only if they face each other across the
@@ -129,7 +128,10 @@ class EscapeRouteService {
       _buildAdjacency(rooms, doors);
 
   /// Returns, for every room, the ordered path of room ids leading to
-  /// the exit room (BFS shortest path over the adjacency graph).
+  /// an exit room: the shortest walk to a way out of the house. Besides
+  /// [exitRoomId], every room with a door to the outside is an exit, and
+  /// each room uses the nearest one that isn't [blocked] -- so a back door
+  /// takes over when the front door can't be reached.
   ///
   /// [blocked] rooms (e.g. ones filled with fire/smoke in the Fire Drill
   /// simulation) are removed from the graph entirely, so every returned
@@ -144,46 +146,129 @@ class EscapeRouteService {
     Set<String> blocked = const {},
   }) {
     if (rooms.isEmpty) return {};
-    // The way out is itself on fire -- nobody has a safe route.
-    if (blocked.contains(exitRoomId)) return {};
-    final adj = _buildAdjacency(rooms, doors);
-    if (blocked.isNotEmpty) {
-      for (final id in blocked) {
-        adj.remove(id);
-      }
-      for (final list in adj.values) {
-        list.removeWhere(blocked.contains);
-      }
-    }
-    final routes = <String, List<String>>{};
-    // BFS from the exit outward, recording parents, then reverse.
-    final parent = <String, String?>{exitRoomId: null};
-    final queue = <String>[exitRoomId];
-    while (queue.isNotEmpty) {
-      final current = queue.removeAt(0);
-      for (final next in adj[current] ?? []) {
-        if (!parent.containsKey(next)) {
-          parent[next] = current;
-          queue.add(next);
+    final graph = walkGraph(rooms, doors);
+    final exits = exitRooms(rooms, exitRoomId, doors: doors).difference(blocked);
+    // Every way out is on fire -- nobody has a safe route.
+    if (exits.isEmpty) return {};
+
+    // Dijkstra from the ways out, over the doorways: how far it is from each
+    // doorway to the outside, and which room the walk goes through next.
+    final ways = graph.doorways;
+    final dist = List.filled(ways.length, double.infinity);
+    final via = List<String?>.filled(ways.length, null);
+    final next = List.filled(ways.length, -1);
+    final done = List.filled(ways.length, false);
+    bool usable(int i) => !blocked.contains(ways[i].roomA) && !blocked.contains(ways[i].roomB);
+    double across(String room, PlanPoint a, PlanPoint b) => pathLength(graph.walk(room, a, b));
+    for (final id in exits) {
+      final room = graph.rooms[id]!;
+      for (final way in FloorPlanService.waysOut(room, doors)) {
+        final out = WalkGraph.stepInto(room, way.door);
+        for (final i in graph.of(id)) {
+          if (!usable(i)) continue;
+          final d = across(id, ways[i].inside[id]!, out);
+          if (d < dist[i]) {
+            dist[i] = d;
+            via[i] = id;
+          }
         }
       }
     }
+    while (true) {
+      var at = -1;
+      for (var i = 0; i < ways.length; i++) {
+        if (!done[i] && dist[i].isFinite && (at < 0 || dist[i] < dist[at])) at = i;
+      }
+      if (at < 0) break;
+      done[at] = true;
+      final room = ways[at].other(via[at]!);
+      for (final i in graph.of(room)) {
+        if (done[i] || !usable(i)) continue;
+        // Through the doorway itself, then across this room.
+        final d = dist[at] +
+            pathLength([ways[at].inside[via[at]!]!, ways[at].at, ways[at].inside[room]!]) +
+            across(room, ways[at].inside[room]!, ways[i].inside[room]!);
+        if (d < dist[i]) {
+          dist[i] = d;
+          via[i] = room;
+          next[i] = at;
+        }
+      }
+    }
+
+    final routes = <String, List<String>>{};
     for (final r in rooms) {
       if (blocked.contains(r.roomId)) continue; // on fire: no safe route
-      if (r.roomId == exitRoomId) {
-        routes[r.roomId] = [exitRoomId];
+      if (exits.contains(r.roomId)) {
+        routes[r.roomId] = [r.roomId];
         continue;
       }
-      if (!parent.containsKey(r.roomId)) continue; // cut off / disconnected
-      final path = <String>[r.roomId];
-      String? cur = r.roomId;
-      while (parent[cur] != null) {
-        cur = parent[cur];
-        path.add(cur!);
+      final from = graph.start(r.roomId);
+      var best = -1;
+      var bestDist = double.infinity;
+      for (final i in graph.of(r.roomId)) {
+        if (!dist[i].isFinite || via[i] == r.roomId) continue;
+        final d = dist[i] + across(r.roomId, from, ways[i].inside[r.roomId]!);
+        if (d < bestDist) {
+          best = i;
+          bestDist = d;
+        }
       }
-      routes[r.roomId] = path;
+      if (best < 0) continue; // cut off / disconnected
+      routes[r.roomId] = [
+        r.roomId,
+        for (var i = best; i >= 0; i = next[i]) via[i]!,
+      ];
     }
     return routes;
+  }
+
+  /// The rooms one can leave the house from: [exitRoomId] and every room
+  /// with a door to the outside.
+  static Set<String> exitRooms(List<Room> rooms, String exitRoomId,
+      {List<Door> doors = const []}) {
+    final outside = {for (final d in doors) if (d.roomBId == null) d.roomAId};
+    return {
+      for (final r in rooms)
+        if (r.roomId == exitRoomId || outside.contains(r.roomId)) r.roomId,
+    };
+  }
+
+  /// The doorways of the plan, or -- while it has no doors yet -- the
+  /// shared walls that stand in for them.
+  ///
+  /// The last graph is kept: the plan asks for its routes on every repaint,
+  /// and the Fire Drill many times a second, mostly without any change.
+  static WalkGraph walkGraph(List<Room> rooms, List<Door> doors) {
+    final key = [
+      for (final r in rooms) ...[
+        r.roomId, r.x, r.y, r.width, r.height,
+        for (final f in r.furniture) ...[
+          f.icon, f.relX, f.relY, f.size, f.rotation, f.widthM, f.depthM, f.heightM, f.elevationM,
+        ],
+      ],
+      for (final d in doors) ...[d.roomAId, d.roomBId, d.side, d.t],
+    ].join('|');
+    if (key != _graphKey) {
+      _graph = _buildWalkGraph(rooms, doors);
+      _graphKey = key;
+    }
+    return _graph!;
+  }
+
+  static WalkGraph? _graph;
+  static String? _graphKey;
+
+  static WalkGraph _buildWalkGraph(List<Room> rooms, List<Door> doors) {
+    final ids = {for (final r in rooms) r.roomId};
+    if (doors.any((d) => ids.contains(d.roomAId) && ids.contains(d.roomBId))) {
+      return WalkGraph(rooms, doors);
+    }
+    return WalkGraph(rooms, const [], links: [
+      for (final e in _buildAdjacency(rooms).entries)
+        for (final other in e.value)
+          if (e.key.compareTo(other) < 0) (e.key, other),
+    ]);
   }
 
   /// The single longest path to the exit, representing the primary

@@ -571,7 +571,11 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
         final a = byId[d.roomAId]?.roomType ?? '?';
         final b = d.roomBId == null ? 'Outside' : (byId[d.roomBId]?.roomType ?? '?');
         return SectionCard(
-          title: d.roomBId == null ? 'Front door' : 'Door',
+          title: d.roomBId != null
+              ? 'Door'
+              : d.roomAId == app.effectiveExitRoomId
+                  ? 'Front door'
+                  : 'Back door',
           trailing: close,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             _InfoLine('Connects', '$a ↔ $b'),
@@ -1100,7 +1104,10 @@ class _PanelButton extends StatelessWidget {
 class _PickedRoomPhoto {
   final Uint8List bytes;
   String roomType;
-  _PickedRoomPhoto(this.bytes, this.roomType);
+
+  /// The inspection this photo was taken from, or null for a new photo.
+  final String? inspectionId;
+  _PickedRoomPhoto(this.bytes, this.roomType, {this.inspectionId});
 }
 
 class _GenerateFloorPlanDialog extends StatefulWidget {
@@ -1113,6 +1120,7 @@ class _GenerateFloorPlanDialog extends StatefulWidget {
 class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
   final List<_PickedRoomPhoto> _photos = [];
   bool _generating = false;
+  String? _error;
 
   Future<void> _pickPhotos() async {
     try {
@@ -1157,9 +1165,39 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
     }
   }
 
+  /// The latest inspection of each room that still has its photo and is not
+  /// in the list yet, newest first.
+  List<Inspection> _availableInspections(AppState app) {
+    final added = _photos.map((p) => p.inspectionId).toSet();
+    final rooms = <String>{};
+    return [
+      for (final i in app.inspections)
+        if (i.imageBase64.isNotEmpty && rooms.add(i.roomLabel) && !added.contains(i.inspectionId)) i,
+    ];
+  }
+
+  /// Reuses rooms that were already photographed for an inspection. The room
+  /// keeps its inspection label, so its hazards are pinned onto it.
+  Future<void> _pickFromInspections() async {
+    final picked = await showDialog<List<Inspection>>(
+      context: context,
+      builder: (context) =>
+          _InspectionRoomsDialog(inspections: _availableInspections(context.read<AppState>())),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _photos.addAll([
+          for (final i in picked)
+            _PickedRoomPhoto(base64Decode(i.imageBase64), i.roomLabel,
+                inspectionId: i.inspectionId),
+        ]));
+  }
+
   Future<void> _generate() async {
     if (_photos.isEmpty) return;
-    setState(() => _generating = true);
+    setState(() {
+      _generating = true;
+      _error = null;
+    });
     final app = context.read<AppState>();
     final messenger = ScaffoldMessenger.of(context);
     try {
@@ -1187,20 +1225,23 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
       if (mounted) Navigator.pop(context);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _generating = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not generate the floor plan: $e')),
-      );
+      // Shown in the dialog: a snack bar would be hidden behind it.
+      setState(() {
+        _generating = false;
+        _error = 'Could not generate the floor plan: $e';
+      });
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final available = _availableInspections(context.watch<AppState>());
     return AlertDialog(
       title: const Text('Generate Floor Plan from Photos'),
       content: SizedBox(
         width: 420,
-        child: Column(
+        child: SingleChildScrollView(
+          child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1208,7 +1249,8 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
               'Add one photo per room, taken from the doorway facing into the '
               'room. Home Safety Inspection System estimates each room\'s size, detects its '
               'furniture and where it stands, and builds an editable 2D and 3D '
-              'floor plan. Existing hazards are pinned onto the matching rooms.',
+              'floor plan. Existing hazards are pinned onto the matching rooms. '
+              'Rooms you have already inspected can be reused.',
               style: TextStyle(fontSize: 12.5, color: AppColors.textMuted),
             ),
             const SizedBox(height: 12),
@@ -1226,19 +1268,28 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
                   icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
                   label: const Text('From gallery'),
                 ),
+                OutlinedButton.icon(
+                  onPressed: _generating || available.isEmpty ? null : _pickFromInspections,
+                  icon: const Icon(Icons.fact_check_outlined, size: 18),
+                  label: const Text('From inspections'),
+                ),
               ],
             ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(_error!, style: const TextStyle(fontSize: 12.5, color: AppColors.critical)),
+            ],
             const SizedBox(height: 10),
             if (_photos.isNotEmpty)
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 260),
-                child: ListView.separated(
+              ListView.separated(
                   shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(), // the dialog scrolls
                   itemCount: _photos.length,
                   separatorBuilder: (_, _) => const SizedBox(height: 8),
                   itemBuilder: (context, i) {
                     final p = _photos[i];
                     return Row(
+                      key: ObjectKey(p),
                       children: [
                         ClipRRect(
                           borderRadius: BorderRadius.circular(6),
@@ -1260,8 +1311,8 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
                     );
                   },
                 ),
-              ),
           ],
+          ),
         ),
       ),
       actions: [
@@ -1275,6 +1326,103 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
                   Text('Analysing rooms…'),
                 ])
               : const Text('Generate Floor Plan'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Checklist of inspected rooms to add to the floor plan; pops the chosen
+/// inspections. Every room starts ticked, since most plans use them all.
+class _InspectionRoomsDialog extends StatefulWidget {
+  final List<Inspection> inspections;
+  const _InspectionRoomsDialog({required this.inspections});
+
+  @override
+  State<_InspectionRoomsDialog> createState() => _InspectionRoomsDialogState();
+}
+
+class _InspectionRoomsDialogState extends State<_InspectionRoomsDialog> {
+  late final Set<String> _chosen = {for (final i in widget.inspections) i.inspectionId};
+
+  // Decoded once, so ticking a box does not decode every photo again.
+  late final Map<String, Uint8List> _thumbs = {
+    for (final i in widget.inspections) i.inspectionId: base64Decode(i.imageBase64),
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.read<AppState>();
+    final all = _chosen.length == widget.inspections.length;
+    return AlertDialog(
+      title: const Text('Choose Inspected Rooms'),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'The latest photo of each room is used, and its hazards are '
+              'pinned onto the plan.',
+              style: TextStyle(fontSize: 12.5, color: AppColors.textMuted),
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () => setState(() => all
+                    ? _chosen.clear()
+                    : _chosen.addAll(widget.inspections.map((i) => i.inspectionId))),
+                child: Text(all ? 'Clear all' : 'Select all'),
+              ),
+            ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final i in widget.inspections)
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: _chosen.contains(i.inspectionId),
+                      onChanged: (v) => setState(() => v == true
+                          ? _chosen.add(i.inspectionId)
+                          : _chosen.remove(i.inspectionId)),
+                      secondary: ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: Image.memory(
+                          _thumbs[i.inspectionId]!,
+                          width: 52,
+                          height: 52,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => const SizedBox(
+                              width: 52, height: 52, child: Icon(Icons.photo_rounded)),
+                        ),
+                      ),
+                      title: Text(i.roomLabel, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(
+                        [
+                          DateFormat('d MMM yyyy').format(i.date),
+                          '${app.hazardsOf(i.inspectionId).length} hazard(s)',
+                        ].join(' · '),
+                        style: const TextStyle(fontSize: 12, color: AppColors.textMuted),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        FilledButton(
+          onPressed: _chosen.isEmpty
+              ? null
+              : () => Navigator.pop(context, [
+                    for (final i in widget.inspections)
+                      if (_chosen.contains(i.inspectionId)) i,
+                  ]),
+          child: Text('Add ${_chosen.length} room(s)'),
         ),
       ],
     );

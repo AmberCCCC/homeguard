@@ -3,6 +3,7 @@
 // mode and the 2D/3D switch at desktop and phone widths, failing on any
 // layout or hit-test exception.
 
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:firebase_auth/firebase_auth.dart';
@@ -196,6 +197,66 @@ void main() {
       await tester.tap(find.text('Play'));
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('Pause'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final size in const [Size(1280, 800), Size(360, 640)]) {
+    testWidgets('generate dialog reuses inspected rooms at ${size.width.toInt()} px wide',
+        (tester) async {
+      // 1x1 PNG
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      Inspection insp(String id, String label, int day, [String photo = png]) => Inspection(
+          inspectionId: id, householdId: 'u1', createdByUserId: 'u1',
+          roomLabel: label, imageBase64: photo, date: DateTime(2026, 12, day));
+      final layout = FloorPlanService.generateLayout(planId: 'p', householdId: 'u1', rooms: [
+        FloorPlanGeneratorInput(roomType: 'Kitchen', imageBytes: base64Decode(png)),
+      ]);
+      final app = AppState(
+          auth: _FakeAuth(),
+          firestoreService: _FakeDb(
+              layout.rooms, FloorPlan(planId: 'p', householdId: 'u1', doors: layout.doors), [], [
+            insp('old', 'Kitchen', 1),
+            insp('new', 'Kitchen', 5),
+            insp('study', 'Study', 3),
+            insp('nophoto', 'Garage', 4, ''),
+          ]));
+      await app.bootstrap();
+      await _pump(tester, app, size);
+
+      final open = find.textContaining(RegExp('Generate|Regenerate')).first;
+      await tester.ensureVisible(open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('From inspections'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('From inspections'));
+      await tester.pumpAndSettle();
+
+      // Latest inspection per room, and only those with a photo.
+      expect(find.byType(CheckboxListTile), findsNWidgets(2));
+      expect(find.textContaining('5 Dec 2026'), findsOneWidget);
+      expect(find.textContaining('1 Dec 2026'), findsNothing);
+      expect(find.text('Garage'), findsNothing);
+
+      // Leave the kitchen out, add the study with its own name.
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Kitchen'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add 1 room(s)'));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(TextField, 'Study'), findsOneWidget);
+
+      // The study is no longer offered; adding the rest disables the button.
+      await tester.ensureVisible(find.text('From inspections'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('From inspections'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CheckboxListTile), findsOneWidget);
+      await tester.tap(find.text('Add 1 room(s)'));
+      await tester.pumpAndSettle();
+      final button = tester.widget<OutlinedButton>(
+          find.ancestor(of: find.text('From inspections'), matching: find.byWidgetPredicate((w) => w is OutlinedButton)));
+      expect(button.onPressed, isNull);
       expect(tester.takeException(), isNull);
     });
   }

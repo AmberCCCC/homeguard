@@ -197,7 +197,7 @@ const _modules = <_Module>[
     title: '5. Floor Plan & Escape Route',
     subtitle: 'Map your home and plan the way out.',
     steps: [
-      'Tap “Floor Plan” in the bottom bar, then “Generate Floor Plan”. Add one photo per room, taken from the doorway, and choose each room’s type. The AI measures the rooms, places the furniture and builds your plan; hazards from your inspections are pinned on the matching rooms.',
+      'Tap “Floor Plan” in the bottom bar, then “Generate Floor Plan”. Add one photo per room, taken from the doorway, and choose each room’s type. Rooms you have already inspected can be added with “From inspections”. The AI measures the rooms, places the furniture and builds your plan; hazards from your inspections are pinned on the matching rooms.',
       'Switch between “2D Plan” (a drawing from above) and “3D” (a model you can turn). “Regenerate” builds the plan again from your photos.',
       'Tell the app where the way out is: tap the room with your main door and choose “Set as exit” (or, in the layout editor, add a door that leads “Outside”). Then tap “Generate Escape Route”; blue arrows show the shortest safe way out from every room.',
       'The line under the buttons sums up your plan (rooms, area, doors, hazards). Drag the TIME REPLAY slider, or press its play button, to see how your home looked after each earlier inspection; the far right is “NOW · LIVE”.',

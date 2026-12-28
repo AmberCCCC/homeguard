@@ -438,9 +438,9 @@ function rebuild() {
       }
     }
   }
-  if (data.exit) {
+  for (const [x, z] of data.exits || []) {
     const s = textSprite('EXIT', { bg: '#2563eb', color: '#fff', bold: 800, height: 0.34 });
-    s.position.set(data.exit[0], 0.5, data.exit[1]);
+    s.position.set(x, 0.5, z);
     root.add(s);
   }
 

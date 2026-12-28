@@ -26,6 +26,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/models.dart';
 import 'ai_vision_service.dart';
+import 'escape_route_service.dart';
 import 'furniture_catalog.dart';
 
 /// Logical size of the floor-plan canvas (32 m x 22 m). Screens render
@@ -124,10 +125,13 @@ class WallSegment {
 
 /// Escape-route geometry shared by the 2D and 3D views.
 class EscapeRouteGeometry {
+  /// One line per room: from the room, through the doorways, to a point
+  /// outside the house.
   final List<List<PlanPoint>> paths;
-  final PlanPoint? exitDoor;
-  final PlanPoint? outside;
-  const EscapeRouteGeometry(this.paths, this.exitDoor, this.outside);
+
+  /// Points just outside every usable way out.
+  final List<PlanPoint> exits;
+  const EscapeRouteGeometry(this.paths, this.exits);
 }
 
 class FloorPlanService {
@@ -153,6 +157,19 @@ class FloorPlanService {
 
   static ({double minW, double maxW, double minD, double maxD}) _limitsFor(String type) =>
       _limits[type] ?? _limits['Other']!;
+
+  /// Which of the five standard room types a (possibly user-typed) room name
+  /// belongs to, so "Master Bedroom" is laid out as a bedroom and "Study" or
+  /// "Foyer" as an other room. The room itself keeps its own name.
+  static String roomKind(String name) {
+    if (name == kHallway || name == kStorage) return name;
+    final n = name.toLowerCase();
+    if (n.contains('bedroom')) return 'Bedroom';
+    if (n.contains('bathroom') || n.contains('toilet')) return 'Bathroom';
+    if (n.contains('kitchen')) return 'Kitchen';
+    if (n.contains('living')) return 'Living Room';
+    return 'Other';
+  }
 
   /// Which rooms grow (or shrink) first when a row has to fit the house
   /// width: living rooms and bedrooms absorb it, wet rooms last.
@@ -186,12 +203,14 @@ class FloorPlanService {
   }) {
     if (rooms.isEmpty) return (rooms: <Room>[], doors: <Door>[]);
 
+    String kind(int i) => roomKind(rooms[i].roomType);
+
     // Preferred size of each room, within its type's limits.
     final pref = [
       for (final r in rooms)
         () {
-          final typical = kTypicalRoomSizeM[r.roomType] ?? kTypicalRoomSizeM['Other']!;
-          final lim = _limitsFor(r.roomType);
+          final typical = kTypicalRoomSizeM[roomKind(r.roomType)] ?? kTypicalRoomSizeM['Other']!;
+          final lim = _limitsFor(roomKind(r.roomType));
           return (
             w: (r.layout?.widthM ?? typical.w).clamp(lim.minW, lim.maxW).toDouble(),
             d: (r.layout?.depthM ?? typical.d).clamp(lim.minD, lim.maxD).toDouble(),
@@ -235,6 +254,14 @@ class FloorPlanService {
       return (rooms: placed, doors: doors);
     }
 
+    // ---- a home with a foyer, dining area or laundry: each has its usual
+    // place, which the simpler layouts below don't know about.
+    final home = _homeLayout(rooms, pref, make);
+    if (home != null &&
+        rooms.any((r) => const {'Entry', 'Dining', 'Service'}.contains(_role(r.roomType)))) {
+      return home;
+    }
+
     // ---- the usual apartment: bedrooms with their bathroom beside them
     // along the back, the living room directly below them as the hub
     // every room opens into, and the kitchen to the right of the living
@@ -242,9 +269,10 @@ class FloorPlanService {
     // room (up to two bedrooms); bigger homes get a hallway instead.
     final hub = _hubLayout(rooms, pref, make);
     if (hub != null) return hub;
+    if (home != null) return home;
 
     // ---- otherwise: private rooms above a hallway, living areas below.
-    bool private(int i) => const {'Bedroom', 'Bathroom'}.contains(rooms[i].roomType);
+    bool private(int i) => const {'Bedroom', 'Bathroom'}.contains(kind(i));
     var top = [for (var i = 0; i < rooms.length; i++) if (private(i)) i];
     var bottom = [for (var i = 0; i < rooms.length; i++) if (!private(i)) i];
     if (top.isEmpty || bottom.isEmpty) {
@@ -256,27 +284,27 @@ class FloorPlanService {
     double rowWidth(List<int> row) => row.fold<double>(0, (s, i) => s + pref[i].w);
     // Keep the two sides roughly the same length.
     while (rowWidth(top) - rowWidth(bottom) > 3.0 && top.length > 1) {
-      final move = top.lastWhere((i) => rooms[i].roomType == 'Bedroom', orElse: () => top.last);
+      final move = top.lastWhere((i) => kind(i) == 'Bedroom', orElse: () => top.last);
       top.remove(move);
       bottom.add(move);
     }
     while (rowWidth(bottom) - rowWidth(top) > 3.0 && bottom.length > 1) {
-      final move = bottom.lastWhere((i) => rooms[i].roomType != 'Living Room',
+      final move = bottom.lastWhere((i) => kind(i) != 'Living Room',
           orElse: () => bottom.last);
       bottom.remove(move);
       top.add(move);
     }
     // Bathrooms between bedrooms; living room first (by the front door),
     // kitchen right next to it.
-    final beds = top.where((i) => rooms[i].roomType != 'Bathroom').toList();
-    final baths = top.where((i) => rooms[i].roomType == 'Bathroom').toList();
+    final beds = top.where((i) => kind(i) != 'Bathroom').toList();
+    final baths = top.where((i) => kind(i) == 'Bathroom').toList();
     top = [
       for (var k = 0; k < max(beds.length, baths.length); k++) ...[
         if (k < beds.length) beds[k],
         if (k < baths.length) baths[k],
       ]
     ];
-    int bottomRank(int i) => switch (rooms[i].roomType) {
+    int bottomRank(int i) => switch (kind(i)) {
           'Living Room' => 0,
           'Kitchen' => 1,
           'Other' => 2,
@@ -299,15 +327,15 @@ class FloorPlanService {
         for (var rank = 0; rank <= 2 && !moved; rank++) {
           final cand = [
             for (var k = 0; k < row.length; k++)
-              if (_flexRank(rooms[row[k]].roomType) == rank &&
+              if (_flexRank(kind(row[k])) == rank &&
                   (delta > 0
-                      ? w[k] < _limitsFor(rooms[row[k]].roomType).maxW - 1e-6
-                      : w[k] > _limitsFor(rooms[row[k]].roomType).minW + 1e-6))
+                      ? w[k] < _limitsFor(kind(row[k])).maxW - 1e-6
+                      : w[k] > _limitsFor(kind(row[k])).minW + 1e-6))
                 k
           ];
           if (cand.isEmpty) continue;
           for (final k in cand) {
-            final lim = _limitsFor(rooms[row[k]].roomType);
+            final lim = _limitsFor(kind(row[k]));
             w[k] = (w[k] + delta / cand.length).clamp(lim.minW, lim.maxW).toDouble();
           }
           moved = true;
@@ -324,7 +352,7 @@ class FloorPlanService {
     final topFit = fit(top);
     final bottomFit = fit(bottom);
     double rowDepth(List<int> row) {
-      final main = row.where((i) => rooms[i].roomType != 'Bathroom');
+      final main = row.where((i) => kind(i) != 'Bathroom');
       return (main.isEmpty ? row : main).map((i) => pref[i].d).reduce(max);
     }
 
@@ -367,8 +395,8 @@ class FloorPlanService {
       final d = _doorBetween(r, hallway);
       if (d != null) doors.add(d);
     }
-    final living = all.where((r) => r.roomType == 'Living Room');
-    final kitchens = all.where((r) => r.roomType == 'Kitchen');
+    final living = all.where((r) => roomKind(r.roomType) == 'Living Room');
+    final kitchens = all.where((r) => roomKind(r.roomType) == 'Kitchen');
     for (final l in living) {
       for (final k in kitchens) {
         final d = _doorBetween(l, k);
@@ -396,7 +424,7 @@ class FloorPlanService {
     List<({double w, double d})> pref,
     Room Function(String type, double x, double y, double w, double d, {Uint8List? photo}) make,
   ) {
-    String type(int i) => rooms[i].roomType;
+    String type(int i) => roomKind(rooms[i].roomType);
     final beds = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Bedroom') i];
     final baths = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Bathroom') i];
     final others = [for (var i = 0; i < rooms.length; i++) if (type(i) == 'Other') i];
@@ -527,7 +555,7 @@ class FloorPlanService {
     var x = 0.0;
     for (var k = 0; k < top.length; k++) {
       final i = top[k];
-      placed[i] = make(type(i), ox + px(x), oy, px(topW[k]), px(topD), photo: rooms[i].imageBytes);
+      placed[i] = make(rooms[i].roomType, ox + px(x), oy, px(topW[k]), px(topD), photo: rooms[i].imageBytes);
       x += topW[k];
     }
     Room? topCupboard;
@@ -535,13 +563,13 @@ class FloorPlanService {
       topCupboard = make(kStorage, ox + px(x), oy, px(topStorage), px(topD));
       extra.add(topCupboard);
     }
-    final hubRoom = make(type(hub), ox, oy + px(topD), px(hubW), px(bottomD),
+    final hubRoom = make(rooms[hub].roomType, ox, oy + px(topD), px(hubW), px(bottomD),
         photo: rooms[hub].imageBytes);
     placed[hub] = hubRoom;
     x = hubW;
     for (var k = 0; k < bottomRest.length; k++) {
       final i = bottomRest[k];
-      placed[i] = make(type(i), ox + px(x), oy + px(topD), px(restW[k]), px(bottomD),
+      placed[i] = make(rooms[i].roomType, ox + px(x), oy + px(topD), px(restW[k]), px(bottomD),
           photo: rooms[i].imageBytes);
       x += restW[k];
     }
@@ -585,6 +613,280 @@ class FloorPlanService {
     return (rooms: all, doors: doors);
   }
 
+  /// What a room is for in a home, from its name: finer than [roomKind],
+  /// because a foyer, a dining area and a laundry each have their place.
+  static String _role(String name) {
+    final kind = roomKind(name);
+    if (kind != 'Other') return kind;
+    final n = name.toLowerCase();
+    bool has(List<String> words) => words.any(n.contains);
+    if (has(['foyer', 'entrance', 'entry', 'porch'])) return 'Entry';
+    if (has(['dining'])) return 'Dining';
+    if (has(['laundry', 'yard', 'utility', 'washing', 'garage', 'store'])) return 'Service';
+    return 'Study';
+  }
+
+  /// Sizes per role in [_homeLayout], in metres: `side` along the side
+  /// wall the room is stacked on, `across` from that wall inwards.
+  static const Map<String, ({double minS, double typS, double maxS, double minA, double maxA})>
+      _homeSizes = {
+    'Living Room': (minS: 3.6, typS: 5.0, maxS: 6.0, minA: 3.8, maxA: 5.4),
+    'Dining': (minS: 2.6, typS: 3.4, maxS: 4.0, minA: 3.0, maxA: 4.8),
+    'Kitchen': (minS: 2.6, typS: 3.4, maxS: 4.0, minA: 2.4, maxA: 3.8),
+    'Service': (minS: 2.2, typS: 2.8, maxS: 3.4, minA: 1.8, maxA: 2.6),
+    'Bedroom': (minS: 2.9, typS: 4.0, maxS: 4.6, minA: 3.2, maxA: 4.4),
+    'Study': (minS: 2.4, typS: 3.0, maxS: 3.6, minA: 2.6, maxA: 4.2),
+    'Bathroom': (minS: 1.7, typS: 2.2, maxS: 2.6, minA: 1.7, maxA: 2.6),
+  };
+
+  /// A family home: the front door opens into the foyer, with the living
+  /// room beside it, the dining area behind that, then the kitchen, and the
+  /// laundry reached through the kitchen. Across a short hallway are the
+  /// study and the bedrooms, the master bedroom furthest back, with a
+  /// bathroom closing off the end of the hallway.
+  ///
+  /// Null when the rooms don't suit it (no living side or no private side,
+  /// or sides too unequal to share one rectangular house).
+  static ({List<Room> rooms, List<Door> doors})? _homeLayout(
+    List<FloorPlanGeneratorInput> rooms,
+    List<({double w, double d})> pref,
+    Room Function(String type, double x, double y, double w, double d, {Uint8List? photo}) make,
+  ) {
+    String role(int i) => _role(rooms[i].roomType);
+    List<int> all(String r) => [for (var i = 0; i < rooms.length; i++) if (role(i) == r) i];
+    double side(int i) {
+      final z = _homeSizes[role(i)]!;
+      // The photo is taken from the door, so its width runs along the wall
+      // the door is in; a kitchen's door faces the front instead.
+      return (role(i) == 'Kitchen' ? pref[i].d : pref[i].w).clamp(z.minS, z.typS).toDouble();
+    }
+
+    double across(int i) {
+      final z = _homeSizes[role(i)]!;
+      return (role(i) == 'Kitchen' ? pref[i].w : pref[i].d).clamp(z.minA, z.maxA).toDouble();
+    }
+
+    final entries = all('Entry'), kitchens = all('Kitchen'), services = all('Service');
+    final baths = all('Bathroom');
+    final beds = all('Bedroom')
+      ..sort((a, b) {
+        int master(int i) => rooms[i].roomType.toLowerCase().contains('master') ? 1 : 0;
+        return master(a) != master(b) ? master(a) - master(b) : b - a;
+      });
+    if (entries.length > 1) return null;
+    final entry = entries.firstOrNull;
+
+    // ---- both sides, from the front of the house to the back.
+    final living = <List<int>>[
+      for (final i in [...all('Living Room'), ...all('Dining')]) [i],
+    ];
+    if (living.isEmpty) return null;
+    for (var k = 0; k < kitchens.length; k++) {
+      living.add([if (k < services.length) services[k], kitchens[k]]);
+    }
+    for (final i in services.skip(kitchens.length)) {
+      living.add([i]);
+    }
+    final private = [...all('Study'), ...beds];
+    if (private.isEmpty) return null;
+    final endBath = baths.firstOrNull;
+    // Any further bathroom goes in front of a bedroom, from the back.
+    for (var k = 1; k < baths.length; k++) {
+      private.insert(max(0, private.length - 2 * k + 1), baths[k]);
+    }
+
+    double rowSide(List<int> row) => side(row.last);
+    double livingH() => living.fold<double>(0, (s, r) => s + rowSide(r));
+    double privateH() => private.fold<double>(0, (s, i) => s + side(i));
+    // A study or spare bedroom may also sit at the back of the living side.
+    while (private.length > 1 && privateH() - livingH() > side(private.first)) {
+      living.add([private.removeAt(0)]);
+    }
+
+    final entryD = entry == null ? 0.0 : pref[entry].d.clamp(2.0, 2.8).toDouble();
+    var bathD = endBath == null ? 0.0 : pref[endBath].d.clamp(1.8, 2.6).toDouble();
+    // The longer side gives way, down to its smallest sizes, so that the
+    // shorter one doesn't have to fill the difference with empty space.
+    final livingLead = [for (final r in living) r.last];
+    double total(List<int> row, double Function(int) size) =>
+        row.fold<double>(0, (s, i) => s + size(i));
+    double smallest(int i) => _homeSizes[role(i)]!.minS;
+    double largest(int i) => _homeSizes[role(i)]!.maxS;
+    double sideDepth(List<int> row, List<int> other) =>
+        min(total(row, side), max(total(row, smallest), total(other, largest)));
+    final houseD = [
+      sideDepth(livingLead, private),
+      sideDepth(private, livingLead),
+      entryD + 1.5 + bathD,
+    ].reduce(max);
+
+    // ---- fit each side to the depth of the house.
+    ({List<double> sizes, double spare}) fitSide(List<int> lead) {
+      final h = [for (final i in lead) side(i)];
+      double left() => houseD - h.fold<double>(0, (s, v) => s + v);
+      final give = [for (var k = 0; k < h.length; k++) h[k] - smallest(lead[k])];
+      final giveSum = give.fold<double>(0, (s, v) => s + v);
+      if (left() < -0.005 && giveSum > 0) {
+        final part = min(1.0, -left() / giveSum);
+        for (var k = 0; k < h.length; k++) {
+          h[k] -= give[k] * part;
+        }
+      }
+      for (var pass = 0; pass < 20 && left() > 0.005; pass++) {
+        final grow = [
+          for (var k = 0; k < h.length; k++)
+            if (h[k] < largest(lead[k]) - 1e-6) k
+        ];
+        if (grow.isEmpty) break;
+        final each = left() / grow.length;
+        for (final k in grow) {
+          h[k] = min(h[k] + each, largest(lead[k]));
+        }
+      }
+      return (sizes: h, spare: max(0, left()));
+    }
+
+    void share(List<double> h, double extra) {
+      for (var k = 0; k < h.length; k++) {
+        h[k] += extra / h.length;
+      }
+    }
+
+    final livingFit = fitSide(livingLead);
+    final privateFit = fitSide(private);
+    if (livingFit.spare > 2.0 || privateFit.spare > 2.4) return null;
+    share(livingFit.sizes, livingFit.spare);
+    // Room for a store by the front door; a sliver goes to the rooms.
+    final store = privateFit.spare >= 1.1 ? privateFit.spare : 0.0;
+    if (store == 0) share(privateFit.sizes, privateFit.spare);
+
+    // The rooms at the back need wall left beside the hallway for a door.
+    const reach = 1.1;
+    bool viaNeighbour(int k) =>
+        k > 0 &&
+        const {'Living Room', 'Dining'}.contains(role(living[k - 1].last)) &&
+        role(living[k].last) == 'Kitchen';
+    if (endBath != null) {
+      bathD = min(bathD, privateFit.sizes.last - reach);
+      if (!viaNeighbour(living.length - 1)) bathD = min(bathD, livingFit.sizes.last - reach);
+      if (bathD < 1.7) return null;
+    }
+
+    // ---- widths.
+    final spineW = entry != null || endBath != null ? 1.9 : 1.2;
+    final livingW = living
+        .map((r) => r.fold<double>(0, (s, i) => s + across(i)))
+        .reduce(max)
+        .clamp(3.8, 6.4)
+        .toDouble();
+    final privateW = private.map(across).reduce(max);
+    final houseW = livingW + spineW + privateW;
+
+    final s = _fitScale(houseW, houseD);
+    final ox = (kCanvasWidth - houseW * kPxPerMeter * s) / 2;
+    final oy = (kCanvasHeight - houseD * kPxPerMeter * s) / 2;
+    double px(double m) => m * kPxPerMeter * s;
+    final placed = List<Room?>.filled(rooms.length, null);
+    final cameraWall = <int, String>{};
+    void put(int i, double x, double y, double w, double d, String door) {
+      placed[i] = make(rooms[i].roomType, ox + px(x), oy + px(y), px(w), px(d),
+          photo: rooms[i].imageBytes);
+      cameraWall[i] = door;
+    }
+
+    var y = houseD;
+    for (var k = 0; k < living.length; k++) {
+      final d = livingFit.sizes[k];
+      y -= d;
+      final row = living[k];
+      var x = 0.0;
+      if (row.length > 1) {
+        // The laundry beside the kitchen.
+        final w = min(across(row.first), livingW - _homeSizes['Kitchen']!.minA);
+        put(row.first, 0, y, w, d, 'right');
+        x = w;
+      }
+      put(row.last, x, y, livingW - x, d, viaNeighbour(k) ? 'bottom' : 'right');
+    }
+    y = houseD;
+    Room? storeRoom;
+    final privateX = livingW + spineW;
+    if (store > 0) {
+      y -= store;
+      storeRoom = make(kStorage, ox + px(privateX), oy + px(y), px(privateW), px(store));
+    }
+    for (var k = 0; k < private.length; k++) {
+      y -= privateFit.sizes[k];
+      put(private[k], privateX, y, privateW, privateFit.sizes[k], 'left');
+    }
+    if (endBath != null) put(endBath, livingW, 0, spineW, bathD, 'bottom');
+    // A foyer is photographed from inside, looking at the front door.
+    if (entry != null) put(entry, livingW, houseD - entryD, spineW, entryD, 'top');
+    final hallway = make(kHallway, ox + px(livingW), oy + px(bathD), px(spineW),
+        px(houseD - entryD - bathD));
+    final result = [...placed.cast<Room>(), hallway, ?storeRoom];
+
+    // A back door from the laundry (or else the kitchen), as most homes
+    // have: the second way out when fire blocks the front of the house. Its
+    // place is kept free before the furniture goes in.
+    Door? backDoor;
+    var backRoom = -1;
+    for (var k = living.length - 1; k >= 0 && backDoor == null; k--) {
+      final i = living[k].first;
+      if (!const {'Service', 'Kitchen'}.contains(role(i))) continue;
+      backRoom = i;
+      backDoor = Door(
+        doorId: _uuid.v4(),
+        roomAId: placed[i]!.roomId,
+        // A kitchen's back wall has its worktop.
+        side: role(i) == 'Service' && k == living.length - 1 ? 'top' : 'left',
+        t: 0.5,
+      );
+    }
+
+    _furnishDetected(result, [for (final r in rooms) r.layout],
+        doorSide: cameraWall,
+        keepClear: {
+          if (backDoor != null) backRoom: _doorZones(placed[backRoom]!, result, [backDoor]),
+        });
+
+    // ---- doors.
+    final foyer = entry == null ? null : placed[entry]!;
+    double shared(Room a, Room b) => min(a.y + a.height, b.y + b.height) - max(a.y, b.y);
+    final doors = <Door>[];
+    void connect(Room a, Room b) {
+      final d = _doorBetween(a, b);
+      if (d != null) doors.add(d);
+    }
+
+    void open(Room r, {bool foyerFirst = false}) {
+      final fits = shared(r, hallway) >= px(1.0);
+      connect(r, foyer != null && ((foyerFirst && shared(r, foyer) >= px(1.0)) || !fits) ? foyer : hallway);
+    }
+
+    for (var k = 0; k < living.length; k++) {
+      final r = placed[living[k].last]!;
+      if (viaNeighbour(k)) {
+        connect(r, placed[living[k - 1].last]!);
+      } else {
+        open(r, foyerFirst: k == 0);
+        if (k > 0 && role(living[k].last) == 'Dining') connect(r, placed[living[k - 1].last]!);
+      }
+      if (living[k].length > 1) connect(placed[living[k].first]!, r);
+    }
+    for (final i in private) {
+      open(placed[i]!);
+    }
+    if (storeRoom != null) open(storeRoom, foyerFirst: true);
+    if (endBath != null) connect(placed[endBath]!, hallway);
+    if (foyer != null) connect(foyer, hallway);
+    doors.add(Door(doorId: _uuid.v4(), roomAId: (foyer ?? hallway).roomId, side: 'bottom', t: 0.5));
+    if (backDoor != null) doors.add(backDoor);
+
+    _furnishAll(result, [for (final r in rooms) r.layout], doors);
+    return (rooms: result, doors: doors);
+  }
+
   /// Shrinks the layout to fit the canvas if it's very large.
   static double _fitScale(double wM, double dM) {
     const margin = 80.0;
@@ -600,15 +902,19 @@ class FloorPlanService {
   /// don't clash with it. [layouts] holds the AI's reading for the first
   /// rooms (the ones from photos). [doorSide] is the wall each room's
   /// door will be in, by index: the photo was taken from the doorway, so
-  /// the room is turned to put the camera's wall there.
+  /// the room is turned to put the camera's wall there. [keepClear] holds
+  /// the swing of doors that are already fixed, by index.
   static void _furnishDetected(List<Room> rooms, List<RoomLayoutResult?> layouts,
-      {Map<int, String> doorSide = const {}}) {
+      {Map<int, String> doorSide = const {},
+      Map<int, List<Rectangle<double>>> keepClear = const {}}) {
     for (var i = 0; i < rooms.length && i < layouts.length; i++) {
       final layout = layouts[i];
       if (layout == null) continue;
       if (layout.aiDetected && layout.furniture.isNotEmpty) {
         rooms[i]
-          ..furniture = furnishRoom(rooms[i], turnLayout(layout, doorSide[i] ?? 'bottom'))
+          ..furniture = furnishRoom(
+              rooms[i], turnLayout(layout, doorSide[i] ?? 'bottom'),
+              keepClear: keepClear[i] ?? const [])
           ..furnitureSource = 'ai'
           ..layoutFailure = null;
       } else {
@@ -736,7 +1042,7 @@ class FloorPlanService {
       }
       if (placer.items.isNotEmpty) return placer.build();
     }
-    (_templates[room.roomType] ?? _furnishOther)(placer);
+    (_templates[room.roomType] ?? _templates[roomKind(room.roomType)] ?? _furnishOther)(placer);
     return placer.build();
   }
 
@@ -1030,7 +1336,7 @@ class FloorPlanService {
     const preference = ['Living Room', 'Other', 'Kitchen', 'Bedroom', 'Bathroom'];
     final ordered = [...rooms]..sort((a, b) {
         int rank(Room r) {
-          final i = preference.indexOf(r.roomType);
+          final i = preference.indexOf(roomKind(r.roomType));
           return i == -1 ? preference.length : i;
         }
 
@@ -1247,7 +1553,7 @@ class FloorPlanService {
       final hi = min(w.to, w.vertical ? room.y + room.height : room.x + room.width) -
           0.35 * kPxPerMeter;
       final len = hi - lo;
-      final width = (room.roomType == 'Bathroom' ? 0.6 : 1.2) * kPxPerMeter;
+      final width = (roomKind(room.roomType) == 'Bathroom' ? 0.6 : 1.2) * kPxPerMeter;
       if (len < width + 10) continue;
       final count = len >= 5.0 * kPxPerMeter ? 2 : 1;
       for (var k = 0; k < count; k++) {
@@ -1446,83 +1752,59 @@ class FloorPlanService {
   }
 
   // ------------------------------------------------------- escape route
-  /// The escape route as drawable polylines: each room's path to the
-  /// exit room bends through the doorway between consecutive rooms, then
-  /// leaves the exit room through its outside door to a point beyond the
-  /// wall.
+  /// Where [room] leads out of the house: its outside doors, or -- if it
+  /// has none yet -- the wall nearest the edge of the plot; each with a
+  /// point outside.
+  static List<({PlanPoint door, PlanPoint outside})> waysOut(Room room, List<Door> doors) {
+    var exterior =
+        doors.where((d) => d.roomAId == room.roomId && d.roomBId == null).toList();
+    if (exterior.isEmpty) {
+      final distances = {
+        'left': room.x,
+        'top': room.y,
+        'right': kCanvasWidth - (room.x + room.width),
+        'bottom': kCanvasHeight - (room.y + room.height),
+      };
+      final side = distances.entries.reduce((a, b) => a.value <= b.value ? a : b).key;
+      exterior = [Door(doorId: '', roomAId: room.roomId, side: side, t: 0.5)];
+    }
+    return [
+      for (final d in exterior)
+        () {
+          final p = doorPosition(room, d);
+          final n = inwardNormal(d.side);
+          return (
+            door: (x: p.x, y: p.y),
+            outside: (x: p.x - n.x * 1.2 * kPxPerMeter, y: p.y - n.y * 1.2 * kPxPerMeter),
+          );
+        }(),
+    ];
+  }
+
+  /// The escape route as drawable polylines: from each room straight to its
+  /// doorway, on from doorway to doorway round the furniture, and out
+  /// through the exit room's outside door to a point beyond the wall.
   static EscapeRouteGeometry routeGeometry(
       List<Room> rooms, List<Door> doors, Map<String, List<String>> routes) {
     final byId = {for (final r in rooms) r.roomId: r};
-
-    // Where the route leaves the house: the exit room's outside door (or
-    // its wall nearest the edge of the plot if it has none yet).
-    PlanPoint? exitDoor;
-    PlanPoint? outside;
-    final exitRoom = routes.isEmpty ? null : byId[routes.values.first.last];
-    if (exitRoom != null) {
-      final exterior =
-          doors.where((d) => d.roomAId == exitRoom.roomId && d.roomBId == null);
-      String side;
-      double t;
-      if (exterior.isNotEmpty) {
-        side = exterior.first.side;
-        t = exterior.first.t;
-      } else {
-        final distances = {
-          'left': exitRoom.x,
-          'top': exitRoom.y,
-          'right': kCanvasWidth - (exitRoom.x + exitRoom.width),
-          'bottom': kCanvasHeight - (exitRoom.y + exitRoom.height),
-        };
-        side = distances.entries.reduce((a, b) => a.value <= b.value ? a : b).key;
-        t = 0.5;
-      }
-      final p = doorPosition(
-          exitRoom, Door(doorId: '', roomAId: exitRoom.roomId, side: side, t: t));
-      final n = inwardNormal(side);
-      exitDoor = (x: p.x, y: p.y);
-      outside = (x: p.x - n.x * 1.2 * kPxPerMeter, y: p.y - n.y * 1.2 * kPxPerMeter);
-    }
-
-    // Each room's route: from its centre through each doorway, and on
-    // entering the exit room straight to its outside door -- not via the
-    // middle of that room (for a hallway that would double back).
+    final ways = {
+      for (final id in {for (final route in routes.values) route.last})
+        if (byId[id] != null) id: waysOut(byId[id]!, doors),
+    };
+    if (ways.isEmpty) return const EscapeRouteGeometry([], []);
+    final graph = EscapeRouteService.walkGraph(rooms, doors);
     final paths = <List<PlanPoint>>[];
     for (final route in routes.values) {
-      if (route.length < 2) continue;
-      final pts = <PlanPoint>[];
-      for (var i = 0; i < route.length - 1; i++) {
-        final a = byId[route[i]];
-        final b = byId[route[i + 1]];
-        if (a == null || b == null) continue;
-        if (pts.isEmpty) pts.add((x: a.centerX, y: a.centerY));
-        final placed = doors.where((d) =>
-            (d.roomAId == a.roomId && d.roomBId == b.roomId) ||
-            (d.roomAId == b.roomId && d.roomBId == a.roomId));
-        PlanPoint? bend;
-        if (placed.isNotEmpty) {
-          final d = placed.first;
-          final p = doorPosition(d.roomAId == a.roomId ? a : b, d);
-          bend = (x: p.x, y: p.y);
-        } else {
-          final g = facingDoorFor(a, b);
-          if (g != null) bend = (x: g.x, y: g.y);
-        }
-        if (bend != null) pts.add(bend);
-        final last = i == route.length - 2;
-        pts.add(last && exitDoor != null ? exitDoor : (x: b.centerX, y: b.centerY));
-      }
-      if (pts.length >= 2) paths.add(pts);
+      final out = ways[route.last];
+      if (out == null || !route.every(graph.rooms.containsKey)) continue;
+      // Nobody starts out in a hallway that is itself the way out.
+      if (route.length == 1 && byId[route.first]!.roomType == kHallway) continue;
+      final path =
+          graph.along(route, graph.start(route.first), [for (final w in out) w.door]);
+      if (path.isEmpty) continue;
+      paths.add([...path, out.firstWhere((w) => w.door == path.last).outside]);
     }
-    if (exitRoom != null && exitDoor != null && outside != null) {
-      // From the exit room itself (unless it's just a hallway), then out.
-      paths.add([
-        if (exitRoom.roomType != kHallway) (x: exitRoom.centerX, y: exitRoom.centerY),
-        exitDoor,
-        outside,
-      ]);
-    }
-    return EscapeRouteGeometry(paths, exitDoor, outside);
+    return EscapeRouteGeometry(paths, [for (final w in ways.values) ...w.map((x) => x.outside)]);
   }
 }
 

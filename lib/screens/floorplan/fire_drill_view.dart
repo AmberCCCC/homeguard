@@ -18,6 +18,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/models.dart';
 import '../../providers/app_state.dart';
+import '../../services/escape_route_service.dart';
 import '../../services/fire_simulation_service.dart';
 import '../../services/floor_plan_service.dart';
 import '../../theme/app_theme.dart';
@@ -212,7 +213,12 @@ class _FireDrillScreenState extends State<FireDrillScreen> {
         : FireSimulationService.cutOffRooms(rooms, doors, exitId, blocked);
 
     final onFire = blocked.length;
-    final exitBlocked = exitId != null && blocked.contains(exitId);
+    final exitBlocked = exitId != null &&
+        EscapeRouteService.exitRooms(rooms, exitId, doors: doors).every(blocked.contains);
+    // Rooms whose usual way out is on fire but that have another.
+    final rerouted = exitId == null || blocked.isEmpty
+        ? 0
+        : FireSimulationService.reroutedRooms(rooms, doors, exitId, blocked).length;
     final safeRooms = rooms.length - onFire - cutOff.length;
 
     final scene = PlanScene.build(appState: app, showHazards: false);
@@ -228,7 +234,7 @@ class _FireDrillScreenState extends State<FireDrillScreen> {
       body: LayoutBuilder(builder: (context, body) {
         final short = body.maxHeight < _shortBody;
         final status =
-            _statusBar(onFire, rooms.length, safeRooms, cutOff, exitBlocked, names);
+            _statusBar(onFire, rooms.length, safeRooms, cutOff, exitBlocked, rerouted, names);
         final plan = _planView(scene, fireByRoom, cutOff, route);
         final controls = _controls(context, rooms, names, compact: short);
         if (!short) {
@@ -286,15 +292,17 @@ class _FireDrillScreenState extends State<FireDrillScreen> {
   }
 
   Widget _statusBar(int onFire, int total, int safe, Set<String> cutOff,
-      bool exitBlocked, Map<String, String> names) {
+      bool exitBlocked, int rerouted, Map<String, String> names) {
     final trapped = cutOff.length;
     final headline = exitBlocked
-        ? 'The exit is cut off by fire'
+        ? 'Every exit is cut off by fire'
         : trapped > 0
-            ? '$trapped room(s) now trapped — no safe way out'
+            ? '$trapped room(s) trapped — close the door and signal at a window'
             : onFire == 0
                 ? 'Press play to start the drill'
-                : 'Escape route re-planned around the fire';
+                : rerouted > 0
+                    ? '$rerouted room(s) sent the next shortest way out'
+                    : 'Every room still has its shortest way out';
     final headlineColor = exitBlocked || trapped > 0
         ? AppColors.critical
         : onFire == 0
@@ -450,7 +458,8 @@ class _FireDrillScreenState extends State<FireDrillScreen> {
           if (!compact) const SizedBox(height: 4),
           if (!compact) const Text(
             'Fire spreads one doorway at a time through the floor plan; the '
-            'green route re-plans around every room already alight. Tip: add '
+            'green route is the shortest safe walk to the nearest exit and '
+            're-plans around every room already alight. Tip: add '
             'or remove doors in the Floor Plan Editor and run the drill again '
             'to see how an extra exit changes who gets out.',
             style: TextStyle(

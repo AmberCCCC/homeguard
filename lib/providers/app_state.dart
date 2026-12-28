@@ -1444,22 +1444,6 @@ class AppState extends ChangeNotifier {
   // --------------------------------------------- AI Floor Plan & Escape
   Future<void> generateFloorPlan(List<FloorPlanGeneratorInput> inputs) async {
     _requireOwner();
-    final oldPlan = currentFloorPlan;
-    if (oldPlan != null) {
-      for (final r in _rooms.where((r) => r.planId == oldPlan.planId)) {
-        await _db.deleteRoom(r.roomId);
-      }
-      _rooms.removeWhere((r) => r.planId == oldPlan.planId);
-
-      for (final e in _escapePlans.where((e) => e.planId == oldPlan.planId)) {
-        await _db.deleteEscapePlan(e.escapePlanId);
-      }
-      _escapePlans.removeWhere((e) => e.planId == oldPlan.planId);
-
-      await _db.deleteFloorPlan(oldPlan.planId);
-      _floorPlans.removeWhere((p) => p.planId == oldPlan.planId);
-    }
-
     // Each room's source photo travels with that Room document
     // (Room.photoBase64) rather than as a list on FloorPlan, so a
     // multi-room plan never risks exceeding Firestore's 1 MiB
@@ -1487,6 +1471,25 @@ class AppState extends ChangeNotifier {
       householdId: householdId,
       rooms: analysed,
     );
+
+    // Only now that the new plan is ready is the old one removed, so a
+    // failed analysis never leaves the household without a floor plan.
+    final oldPlan = currentFloorPlan;
+    if (oldPlan != null) {
+      for (final r in _rooms.where((r) => r.planId == oldPlan.planId)) {
+        await _db.deleteRoom(r.roomId);
+      }
+      _rooms.removeWhere((r) => r.planId == oldPlan.planId);
+
+      for (final e in _escapePlans.where((e) => e.planId == oldPlan.planId)) {
+        await _db.deleteEscapePlan(e.escapePlanId);
+      }
+      _escapePlans.removeWhere((e) => e.planId == oldPlan.planId);
+
+      await _db.deleteFloorPlan(oldPlan.planId);
+      _floorPlans.removeWhere((p) => p.planId == oldPlan.planId);
+    }
+
     final rooms = layout.rooms;
     final frontDoor = layout.doors.where((d) => d.roomBId == null).firstOrNull;
     final plan = FloorPlan(

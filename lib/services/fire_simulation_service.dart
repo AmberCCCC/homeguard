@@ -110,6 +110,23 @@ class FireSimulationService {
     return FloorPlanService.routeGeometry(rooms, doors, routes);
   }
 
+  /// Rooms that still get out, but by a different way than without a fire:
+  /// their shortest route was blocked and the next shortest took its place.
+  static Set<String> reroutedRooms(
+    List<Room> rooms,
+    List<Door> doors,
+    String exitRoomId,
+    Set<String> blocked,
+  ) {
+    final usual = EscapeRouteService.allRoutesToExit(rooms, exitRoomId, doors: doors);
+    final now =
+        EscapeRouteService.allRoutesToExit(rooms, exitRoomId, doors: doors, blocked: blocked);
+    return {
+      for (final e in now.entries)
+        if (e.value.join('>') != usual[e.key]?.join('>')) e.key,
+    };
+  }
+
   /// Rooms that are still clear at time [t] but can no longer reach the
   /// exit (the fire has boxed them in) -- the people there are trapped.
   static Set<String> cutOffRooms(

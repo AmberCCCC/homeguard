@@ -135,8 +135,8 @@ Map<String, Object?> scene3dJson(PlanScene s) {
           for (final p in path) [_m(p.x), _m(p.y)]
         ]
     ],
-    'exit': s.route?.outside == null
-        ? null
-        : [_m(s.route!.outside!.x), _m(s.route!.outside!.y)],
+    'exits': [
+      for (final p in s.route?.exits ?? const <PlanPoint>[]) [_m(p.x), _m(p.y)],
+    ],
   };
 }

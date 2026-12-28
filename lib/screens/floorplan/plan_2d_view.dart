@@ -1076,8 +1076,7 @@ class PlanPainter extends CustomPainter {
         _arrow(canvas, Offset(path[i].x, path[i].y), Offset(path[i + 1].x, path[i + 1].y), paint);
       }
     }
-    final out = g.outside;
-    if (out != null) {
+    for (final out in g.exits) {
       final c = Offset(out.x, out.y);
       canvas.drawCircle(c, 6, Paint()..color = color);
       final tp = TextPainter(

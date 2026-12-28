@@ -76,6 +76,12 @@ void main() {
       expect(routes.containsKey('B'), isFalse); // the burning room has no route
     });
 
+    test('rooms that lose their usual way out are counted as rerouted', () {
+      expect(FireSimulationService.reroutedRooms(rooms, doors, 'D', const {}), isEmpty);
+      final usual = EscapeRouteService.allRoutesToExit(rooms, 'D', doors: doors)['A']![1];
+      expect(FireSimulationService.reroutedRooms(rooms, doors, 'D', {usual}), {'A'});
+    });
+
     test('a room boxed in by fire is reported as cut off', () {
       // Both B and C alight: A can no longer reach the exit.
       final cutOff = FireSimulationService.cutOffRooms(rooms, doors, 'D', {'B', 'C'});
