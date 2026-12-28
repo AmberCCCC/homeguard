@@ -89,7 +89,9 @@ function wallBoxes(w) {
   // split a wall at its openings; doors keep a lintel above 2.1 m
   const len = Math.hypot(w.bx - w.ax, w.bz - w.az); if (len < .02) return [];
   const ux = (w.bx - w.ax) / len, uz = (w.bz - w.az) / len;
-  const ops = (w.openings || []).map(o => [Math.max(0, o.s), Math.min(len, o.e), o]).sort((a, b) => a[0] - b[0]);
+  // openings are measured along the plan's axis, not from the wall's start
+  const from = Math.abs(w.bx - w.ax) < 1e-6 ? w.az : w.ax;
+  const ops = (w.openings || []).map(o => [Math.max(0, o.s - from), Math.min(len, o.e - from), o]).sort((a, b) => a[0] - b[0]);
   const out = []; let cur = 0;
   const seg = (s, e, y0, y1, open) => { if (e - s > .01) out.push({ s, e, y0, y1, open }); };
   for (const [s, e, o] of ops) { seg(cur, s, 0, 2.6); seg(s, e, o.door ? 2.1 : 0, o.door ? 2.6 : .9, true); if (!o.door) seg(s, e, 2.2, 2.6, true); cur = Math.max(cur, e); }
