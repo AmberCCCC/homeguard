@@ -7,6 +7,8 @@ import 'dart:ui_web' as ui_web;
 import 'package:flutter/material.dart';
 import 'package:web/web.dart' as web;
 
+import '../../router/popup_observer.dart';
+
 class TwinHost extends StatefulWidget {
   final String sceneJson;
   final ValueChanged<String> onRoomTap;
@@ -36,7 +38,6 @@ class _TwinHostState extends State<TwinHost> {
       ..style.width = '100%'
       ..style.height = '100%'
       ..style.background = 'transparent'
-      ..style.pointerEvents = widget.interactive ? 'auto' : 'none'
       ..setAttribute('allowtransparency', 'true');
     _iframe.addEventListener('load', ((web.Event _) => _send()).toJS);
     ui_web.platformViewRegistry.registerViewFactory(_viewType, (int _) => _iframe);
@@ -51,7 +52,12 @@ class _TwinHostState extends State<TwinHost> {
       }
     }).toJS;
     web.window.addEventListener('message', _onMessage);
+    PopupObserver.popupOpen.addListener(_letClicksThrough);
+    _letClicksThrough();
   }
+
+  void _letClicksThrough() => _iframe.style.pointerEvents =
+      widget.interactive && !PopupObserver.popupOpen.value ? 'auto' : 'none';
 
   void _send() {
     _iframe.contentWindow?.postMessage(
@@ -68,6 +74,7 @@ class _TwinHostState extends State<TwinHost> {
 
   @override
   void dispose() {
+    PopupObserver.popupOpen.removeListener(_letClicksThrough);
     web.window.removeEventListener('message', _onMessage);
     super.dispose();
   }

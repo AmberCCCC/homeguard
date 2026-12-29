@@ -15,10 +15,12 @@ import '../screens/inspector/inspection_history_screen.dart';
 import '../screens/settings/settings_screen.dart';
 import '../screens/shell/app_shell.dart';
 import '../screens/sound/sound_guardian_screen.dart';
+import 'popup_observer.dart';
 
 GoRouter buildRouter(AppState appState) {
   return GoRouter(
     initialLocation: '/dashboard',
+    observers: [PopupObserver()],
     refreshListenable: appState,
     redirect: (context, state) {
       final loggedIn = appState.isLoggedIn;
@@ -33,6 +35,7 @@ GoRouter buildRouter(AppState appState) {
         builder: (context, state) => const LoginRegisterScreen(),
       ),
       ShellRoute(
+        observers: [PopupObserver()],
         builder: (context, state, child) =>
             AppShell(location: state.matchedLocation, child: child),
         routes: [

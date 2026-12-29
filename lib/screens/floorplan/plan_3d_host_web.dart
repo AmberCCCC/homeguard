@@ -7,6 +7,8 @@ import 'dart:ui_web' as ui_web;
 import 'package:flutter/material.dart';
 import 'package:web/web.dart' as web;
 
+import '../../router/popup_observer.dart';
+
 class Plan3DHost extends StatefulWidget {
   final String sceneJson;
   const Plan3DHost({super.key, required this.sceneJson});
@@ -38,7 +40,12 @@ class _Plan3DHostState extends State<Plan3DHost> {
       if (data is Map && data['type'] == 'hg-ready') _send();
     }).toJS;
     web.window.addEventListener('message', _onMessage);
+    PopupObserver.popupOpen.addListener(_letClicksThrough);
+    _letClicksThrough();
   }
+
+  void _letClicksThrough() =>
+      _iframe.style.pointerEvents = PopupObserver.popupOpen.value ? 'none' : 'auto';
 
   void _send() {
     _iframe.contentWindow?.postMessage(
@@ -55,6 +62,7 @@ class _Plan3DHostState extends State<Plan3DHost> {
 
   @override
   void dispose() {
+    PopupObserver.popupOpen.removeListener(_letClicksThrough);
     web.window.removeEventListener('message', _onMessage);
     super.dispose();
   }
