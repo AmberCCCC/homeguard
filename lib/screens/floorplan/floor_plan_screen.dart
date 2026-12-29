@@ -427,11 +427,13 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
                 ),
               _InfoLine(
                 'Exit room',
-                rooms
-                        .where((r) => r.roomId == appState.effectiveExitRoomId)
-                        .map((r) => r.roomType)
-                        .firstOrNull ??
-                    'Auto-detected',
+                (appState.hasDefinedExit
+                        ? rooms
+                            .where((r) => r.roomId == appState.effectiveExitRoomId)
+                            .map((r) => r.roomType)
+                            .firstOrNull
+                        : null) ??
+                    'Not marked',
               ),
               _InfoLine(
                 'Escape route',
@@ -464,7 +466,7 @@ class _FloorPlanScreenState extends State<FloorPlanScreen> {
     switch (sel.kind) {
       case 'room':
         final r = byId[sel.id]!;
-        final isExit = app.effectiveExitRoomId == r.roomId;
+        final isExit = app.hasDefinedExit && app.effectiveExitRoomId == r.roomId;
         final wM = r.width / kPxPerMeter, hM = r.height / kPxPerMeter;
         return SectionCard(
           title: r.roomType,

@@ -245,10 +245,11 @@ class FloorPlanService {
             photo: rooms[i].imageBytes));
         x += pref[i].w;
       }
-      _furnishDetected(placed, [for (final r in rooms) r.layout],
-          doorSide: placed.length == 2 ? const {0: 'right', 1: 'left'} : const {});
+      final doorSide = placed.length == 2 ? const {0: 'right', 1: 'left'} : const <int, String>{};
+      _furnishDetected(placed, [for (final r in rooms) r.layout], doorSide: doorSide);
       final doors = computeDoors(placed);
-      final front = exteriorDoorFor(placed);
+      final front =
+          _frontDoor(placed, placed, [for (final r in rooms) r.layout], doors, doorSide);
       if (front != null) doors.add(front);
       _furnishAll(placed, [for (final r in rooms) r.layout], doors);
       return (rooms: placed, doors: doors);
@@ -580,8 +581,8 @@ class FloorPlanService {
     }
     final all = [...placed.cast<Room>(), ...extra];
 
-    _furnishDetected(all, [for (final r in rooms) r.layout],
-        doorSide: {for (final i in bottomRest) i: 'left'});
+    final doorSide = {for (final i in bottomRest) i: 'left'};
+    _furnishDetected(all, [for (final r in rooms) r.layout], doorSide: doorSide);
 
     // Doors: every back room into the living room; the kitchen opens to
     // the living room; a cupboard opens into whatever room it's next to.
@@ -606,7 +607,8 @@ class FloorPlanService {
       final d = _doorBetween(bottomCupboard, front.last);
       if (d != null) doors.add(d);
     }
-    final frontDoor = exteriorDoorFor([hubRoom]);
+    final frontDoor =
+        _frontDoor([hubRoom], all, [for (final r in rooms) r.layout], doors, doorSide);
     if (frontDoor != null) doors.add(frontDoor);
 
     _furnishAll(all, [for (final r in rooms) r.layout], doors);
@@ -1258,7 +1260,12 @@ class FloorPlanService {
 
   /// Whether a door of [width] centred at [along] on [side] of [room] has
   /// room to open -- no furniture in the square its leaf sweeps through.
-  static bool _doorIsClear(Room room, String side, double along, double width) {
+  static bool _doorIsClear(Room room, String side, double along, double width) =>
+      _inDoorway(room, side, along, width) == 0;
+
+  /// How many pieces of furniture stand where that door would open. A door
+  /// opens over a rug.
+  static int _inDoorway(Room room, String side, double along, double width) {
     final depth = width + 0.1 * kPxPerMeter;
     final half = width / 2 + 4;
     final Rectangle<double> zone = switch (side) {
@@ -1267,8 +1274,12 @@ class FloorPlanService {
       'top' => Rectangle(along - half, room.y, half * 2, depth),
       _ => Rectangle(along - half, room.y + room.height - depth, half * 2, depth),
     };
-    return !room.furniture.any(
-        (f) => furnitureElevationM(f) < 1.9 && furnitureRect(room, f).intersects(zone));
+    return room.furniture
+        .where((f) =>
+            furnitureHeightM(f) > 0.05 &&
+            furnitureElevationM(f) < 1.9 &&
+            furnitureRect(room, f).intersects(zone))
+        .length;
   }
 
   /// Candidate door centres along [lo]..[hi], nearest [preferred] first.
@@ -1329,9 +1340,27 @@ class FloorPlanService {
     );
   }
 
+  /// The front door of a new layout, in one of [candidates]. Every home has
+  /// one: when furniture stands along all the outside walls, the door goes
+  /// where the least is in its way and that room is furnished again around it.
+  static Door? _frontDoor(List<Room> candidates, List<Room> rooms,
+      List<RoomLayoutResult?> layouts, List<Door> doors, Map<int, String> doorSide) {
+    final free = exteriorDoorFor(candidates);
+    if (free != null) return free;
+    final door = exteriorDoorFor(candidates, evenIfBlocked: true);
+    if (door == null) return null;
+    final i = rooms.indexWhere((r) => r.roomId == door.roomAId);
+    _furnishDetected([rooms[i]], [i < layouts.length ? layouts[i] : null],
+        doorSide: {0: doorSide[i] ?? 'bottom'},
+        keepClear: {0: _doorZones(rooms[i], rooms, [...doors, door])});
+    return door;
+  }
+
   /// A front door on an outside wall -- preferably the living room's,
-  /// on the bottom wall, wherever it can open freely.
-  static Door? exteriorDoorFor(List<Room> rooms) {
+  /// on the bottom wall, wherever it can open freely. Null if furniture
+  /// blocks every spot, unless [evenIfBlocked]: then the spot in the first
+  /// suitable room with the fewest pieces in the way.
+  static Door? exteriorDoorFor(List<Room> rooms, {bool evenIfBlocked = false}) {
     if (rooms.isEmpty) return null;
     const preference = ['Living Room', 'Other', 'Kitchen', 'Bedroom', 'Bathroom'];
     final ordered = [...rooms]..sort((a, b) {
@@ -1344,6 +1373,8 @@ class FloorPlanService {
       });
     final walls = buildWalls(rooms, const []);
     for (final room in ordered) {
+      Door? best;
+      var fewest = room.furniture.length + 1;
       for (final side in ['bottom', 'left', 'right', 'top']) {
         final vertical = side == 'left' || side == 'right';
         final edge = switch (side) {
@@ -1362,17 +1393,20 @@ class FloorPlanService {
           final hi = min(seg.to, vertical ? room.y + room.height : room.x + room.width);
           if (hi - lo < kExteriorDoorPx + 20) continue;
           for (final c in _candidates(lo, hi, kExteriorDoorPx, (lo + hi) / 2)) {
-            if (_doorIsClear(room, side, c, kExteriorDoorPx)) {
-              return Door(
-                doorId: _uuid.v4(),
-                roomAId: room.roomId,
-                side: side,
-                t: _tFor(room, side, c),
-              );
-            }
+            final blocking = _inDoorway(room, side, c, kExteriorDoorPx);
+            if (blocking >= fewest) continue;
+            fewest = blocking;
+            best = Door(
+              doorId: _uuid.v4(),
+              roomAId: room.roomId,
+              side: side,
+              t: _tFor(room, side, c),
+            );
+            if (blocking == 0) return best;
           }
         }
       }
+      if (evenIfBlocked && best != null) return best;
     }
     return null;
   }
@@ -1860,6 +1894,16 @@ class _Placer {
 
   /// [builtIn]: [it] was seen in the photo, so a built-in appliance may
   /// sit inside a worktop run it was seen in.
+  /// Whether the item leaves the doors free to open: a rug or something high
+  /// on the wall always does.
+  bool _clearsDoors(_PlacedItem it) =>
+      it.height <= 0.05 ||
+      it.elevation >= _aboveDoors ||
+      !keepClear.any((o) {
+        final x = it.rect.intersection(o);
+        return x != null && x.width > 0.01 && x.height > 0.01;
+      });
+
   bool _fits(_PlacedItem it, {bool builtIn = false}) {
     if (!_inside(it)) return false;
     final me = it.rect;
@@ -1868,7 +1912,7 @@ class _Placer {
       return x != null && x.width > 0.01 && x.height > 0.01;
     }
 
-    if (it.elevation < _aboveDoors && keepClear.any(hits)) return false;
+    if (!_clearsDoors(it)) return false;
     for (final o in items) {
       if (builtIn &&
           ((o.type == 'kitchen-base' && _builtIn.contains(it.type)) ||
@@ -2031,7 +2075,9 @@ class _Placer {
         }
       }
     }
-    items.add(tries.firstWhere((t) => _fits(t, builtIn: true), orElse: () => base));
+    // In a room too full for it, it may touch other furniture but not a door.
+    items.add(tries.firstWhere((t) => _fits(t, builtIn: true),
+        orElse: () => tries.firstWhere(_clearsDoors, orElse: () => base)));
   }
 
   List<FurniturePlacement> build() => items

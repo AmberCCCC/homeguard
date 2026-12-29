@@ -173,6 +173,27 @@ void main() {
     });
   }
 
+  // The app used to treat a room it guessed as the exit, so it showed an exit
+  // nobody had marked and hid that room's "Set as exit" button.
+  testWidgets('a plan without an exit says so, and any room can be set as exit', (tester) async {
+    final app = (await tester.runAsync(_appState))!;
+    app.currentFloorPlan!
+      ..doors.removeWhere((d) => d.roomBId == null)
+      ..exitRoomId = null;
+    await _pump(tester, app, const Size(1440, 1000));
+    expect(app.hasDefinedExit, isFalse);
+    expect(find.text('Not marked'), findsOneWidget);
+
+    final guessed = app.currentRooms.firstWhere((r) => r.roomId == app.effectiveExitRoomId);
+    await _tapText(tester, 'Edit floor plan layout');
+    await _tapCanvas(tester, guessed.x + 6, guessed.y + guessed.height - 6);
+    expect(find.text('Escape route ends here'), findsNothing);
+    await _tapText(tester, 'Set as exit');
+    expect(app.hasDefinedExit, isTrue);
+    expect(find.text('Not marked'), findsNothing);
+    expect(find.text('Escape route ends here'), findsOneWidget);
+  });
+
   // The map used to get only the height left over by the status bar and the
   // controls, which is zero in a short window, so it vanished.
   for (final size in const [

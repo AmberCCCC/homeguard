@@ -747,6 +747,53 @@ void main() {
       expect(g.paths.every((p) => g.exits.contains(p.last)), isTrue);
     });
 
+    test('a small home has a front door however full its rooms are', () {
+      // rotation: the wall its back is against (0 top, 90 right, 180 bottom, 270 left).
+      DetectedFurniture item(String type, double x, double y, int rotation, double w, double d,
+              {bool wall = true}) =>
+          DetectedFurniture(type: type, relX: x, relY: y, rotation: rotation, againstWall: wall,
+              widthM: w, depthM: d, imageBox: const [0, 0, 1, 1]);
+      final rug = [
+        item('sofa', .5, .05, 0, 2.2, .9),
+        item('tv-stand', .5, .95, 180, 1.8, .4),
+        item('rug', .5, .5, 0, 2.9, 3.3, wall: false),
+      ];
+      final packed = [
+        for (var a = .15; a < 1; a += .23)
+          for (final (x, y, turn) in [(a, .05, 0), (.95, a, 90), (a, .95, 180), (.05, a, 270)])
+            item('wardrobe', x, y, turn, 1.0, .6),
+      ];
+      for (final furniture in [rug, packed]) {
+        for (final types in [
+          ['Living Room', 'Bedroom'],
+          ['Living Room'],
+          ['Living Room', 'Bedroom', 'Kitchen', 'Bathroom'],
+        ]) {
+          final home = FloorPlanService.generateLayout(planId: 'p', householdId: 'h', rooms: [
+            for (final t in types)
+              FloorPlanGeneratorInput(roomType: t, imageBytes: Uint8List(0),
+                  layout: RoomLayoutResult(
+                      widthM: 4.8, depthM: 5.2, aiDetected: true, furniture: furniture)),
+          ]);
+          final what = '$types with ${furniture.length} items each';
+          final front = home.doors.where((d) => d.roomBId == null).toList();
+          expect(front, isNotEmpty, reason: '$what has no front door');
+          final room = home.rooms.firstWhere((r) => r.roomId == front.first.roomAId);
+          final p = FloorPlanService.doorPosition(room, front.first);
+          final n = FloorPlanService.inwardNormal(front.first.side);
+          final inside = Point(p.x + n.x * 25, p.y + n.y * 25);
+          expect(room.furniture, isNotEmpty);
+          for (final f in room.furniture.where((f) => f.icon != 'rug')) {
+            expect(FloorPlanService.furnitureRect(room, f).containsPoint(inside), isFalse,
+                reason: '${f.icon} stands in the front door of $what');
+          }
+          final routes =
+              EscapeRouteService.allRoutesToExit(home.rooms, room.roomId, doors: home.doors);
+          expect(routes.length, home.rooms.length, reason: 'everyone gets out of $what');
+        }
+      }
+    });
+
     test('the back door is there however full the laundry photo is', () {
       final home = FloorPlanService.generateLayout(planId: 'p', householdId: 'h', rooms: [
         for (final t in ['Foyer', 'Living Room', 'Kitchen', 'Bedroom', 'Bathroom'])
