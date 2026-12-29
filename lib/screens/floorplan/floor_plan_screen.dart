@@ -18,6 +18,7 @@ import 'package:provider/provider.dart';
 import '../../models/models.dart';
 import '../../providers/app_state.dart';
 import '../../services/floor_plan_service.dart';
+import '../../services/photo_shrink.dart';
 import '../../services/furniture_catalog.dart';
 import '../../services/insights_service.dart';
 import '../../services/sfx/sfx.dart';
@@ -1136,7 +1137,7 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
       // from Kitchen every time.
       final startIndex = _photos.length;
       for (var i = 0; i < files.length; i++) {
-        final bytes = await files[i].readAsBytes();
+        final bytes = await shrinkPhoto(await files[i].readAsBytes());
         setState(() => _photos
             .add(_PickedRoomPhoto(bytes, roomTypes[(startIndex + i) % roomTypes.length])));
       }
@@ -1155,7 +1156,7 @@ class _GenerateFloorPlanDialogState extends State<_GenerateFloorPlanDialog> {
       final file = await ImagePicker()
           .pickImage(source: ImageSource.camera, maxWidth: 800, imageQuality: 55);
       if (file == null) return;
-      final bytes = await file.readAsBytes();
+      final bytes = await shrinkPhoto(await file.readAsBytes());
       setState(() => _photos
           .add(_PickedRoomPhoto(bytes, roomTypes[_photos.length % roomTypes.length])));
     } catch (_) {

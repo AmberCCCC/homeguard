@@ -43,6 +43,8 @@ dependencies:
   shared_preferences: ^2.3.3
   # Media capture for inspection photos / appliance nameplates / floor plan photos
   image_picker: ^1.1.2
+  # Re-saves photos that are too large to store (already used by pdf)
+  image: ^4.13.1
   # File system paths for locally cached images (Cloud Storage substitute)
   path_provider: ^2.1.5
   # HTTP client for the pluggable Claude Vision API integration

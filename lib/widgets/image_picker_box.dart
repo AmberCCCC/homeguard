@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../services/photo_shrink.dart';
 import '../theme/app_theme.dart';
 
 /// A tap-to-capture box used by the AI Safety Inspector, Appliance
@@ -59,7 +60,7 @@ class ImagePickerBox extends StatelessWidget {
         imageQuality: 60,
       );
       if (file == null) return;
-      final data = await file.readAsBytes();
+      final data = await shrinkPhoto(await file.readAsBytes());
       onPicked(data);
     } catch (_) {
       if (context.mounted) {
